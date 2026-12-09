@@ -293,6 +293,12 @@ pub struct Repo {
     /// Accept a Release file older than the one already mirrored.
     #[serde(default)]
     pub allow_downgrade: bool,
+    /// Follow redirects that lead from the repository's host to this machine or a private
+    /// network (loopback, RFC 1918, link-local, ...). Off by default: a public mirror has
+    /// no business sending a client there. Needed only when an internal upstream redirects
+    /// to another internal host.
+    #[serde(default)]
+    pub allow_private_redirects: bool,
     pub user_agent: Option<String>,
     pub auth: Option<Auth>,
     #[serde(default = "d_true")]

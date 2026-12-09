@@ -2549,3 +2549,77 @@ async fn maven_artifacts_bring_parents_boms_and_runtime_dependencies() {
     sync_ok(base.path(), &entry(&format!("lockfiles = [{list:?}]"))).await;
     assert!(has("org/z/bad/1/bad-1.jar") && !has("org/w/ok/2/ok-2.pom"));
 }
+
+// ---------------------------------------------------------------- request forgery (CHV-02)
+
+/// A name in registry metadata is somebody else's text. Read as a URL it must never take a
+/// request to another host, and nothing from another host is stored in the mirror.
+#[tokio::test]
+async fn names_in_registry_metadata_cannot_send_requests_elsewhere() {
+    let (up, inside, base) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let srv = serve(up.path().to_path_buf()).await;
+    // A service only the mirror host can reach, answering whatever is asked of it.
+    let internal = serve(inside.path().to_path_buf()).await;
+    let port = internal.url.rsplit(':').next().unwrap().to_string();
+    for rel in ["secret/a/1/a-1.pom", "secret/a/1/a-1.jar"] {
+        let p = inside.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, pom("secret", "a", "1", "")).unwrap();
+    }
+    let u = up.path();
+    let evil_group = format!("//localhost:{port}/secret");
+    mvn_artifact(
+        u,
+        "org.app",
+        "app",
+        "1.0",
+        &format!("<dependencies>{}{}</dependencies>", dep(&evil_group, "a", Some("1"), ""), dep("org.w", "ok", Some("1"), "")),
+    );
+    mvn_artifact(u, "org.w", "ok", "1", "");
+    let e = format!(
+        "[[repo]]\nname = \"mvn\"\nformat = \"maven\"\nurl = \"{}/maven2/\"\npackages = [\"org.app:app:1.0\"]\n",
+        srv.url
+    );
+    let r = sync_ok(base.path(), &e).await;
+    assert!(r.has_log("not a usable Maven coordinate"), "{}", r.logs.join("\n"));
+    assert!(internal.state.seen.lock().unwrap().is_empty(), "a request reached the internal service");
+    let hosts: Vec<String> = std::fs::read_dir(base.path().join("mirror"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(hosts, [srv.url.trim_start_matches("http://")], "only the registry's own host has a directory");
+    // The honest dependency beside it is still mirrored.
+    let m = base.path().join("mirror").join(&hosts[0]).join("maven2");
+    assert!(m.join("org/w/ok/1/ok-1.jar").is_file());
+
+    // The same name given in the configuration is an error, not a skipped dependency.
+    let e2 = format!(
+        "[[repo]]\nname = \"mvn\"\nformat = \"maven\"\nurl = \"{}/maven2/\"\npackages = [\"https://localhost/x:a:1\"]\n",
+        srv.url
+    );
+    assert!(sync_with(base.path(), &e2, SyncOptions::default()).await.map(|r| !r.summary.success()).unwrap_or(true));
+    assert!(internal.state.seen.lock().unwrap().is_empty());
+}
+
+/// Mirrors redirect to CDNs, so a redirect may leave the repository's host: but not for this
+/// machine or a private network, unless the entry says so.
+#[tokio::test]
+async fn redirects_into_private_networks_are_refused() {
+    let up = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    Fixture::default().build(&up.path().join("repo"), "stable", &[pkg("alpha", "1.0")]);
+    let origin = serve(up.path().to_path_buf()).await;
+    let internal = serve(up.path().to_path_buf()).await;
+    // Another name for an address on this machine: a different host as far as URLs go.
+    let target = internal.url.replace("127.0.0.1", "localhost");
+    origin.state.redirect.lock().unwrap().push(("/repo/pool/".into(), target));
+
+    let r = sync_with(base.path(), &repo(&origin.url, ""), SyncOptions::default()).await.unwrap();
+    assert!(!r.summary.success());
+    assert!(r.has_log("redirect to localhost") && r.has_log("allow_private_redirects"), "{}", r.logs.join("\n"));
+    assert!(internal.state.seen.lock().unwrap().is_empty(), "the redirect was followed");
+    assert!(!deb_path(&base.path().join("mirror/t"), "alpha", "1.0").exists());
+
+    sync_ok(base.path(), &repo(&origin.url, "allow_private_redirects = true")).await;
+    assert!(deb_path(&base.path().join("mirror/t"), "alpha", "1.0").is_file());
+}

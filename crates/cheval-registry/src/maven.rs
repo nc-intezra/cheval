@@ -182,6 +182,36 @@ fn interp_dep(d: &PomDep, props: &BTreeMap<String, String>) -> PomDep {
     }
 }
 
+/// One part of a coordinate as it may appear in a repository path. Coordinates come from
+/// POMs, which anyone who publishes an artifact writes: a part is letters, digits and
+/// `. _ - +`, starts with none of the punctuation that makes a path special, and is never
+/// `.` or `..`. (Maven itself allows `[A-Za-z0-9_.-]` for ids.)
+fn part_ok(s: &str, extra: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..")
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') || extra.contains(c))
+}
+
+/// Refuse coordinates that would not stay a plain path below the repository.
+pub fn check_gav(gav: &Gav) -> Result<()> {
+    let (g, a, v) = gav;
+    if !part_ok(g, "") || !part_ok(a, "") || !part_ok(v, "+") {
+        bail!("{g}:{a}:{v}: not a usable Maven coordinate (unexpected characters)");
+    }
+    Ok(())
+}
+
+/// The same for a classifier and a file extension.
+fn check_file_parts(classifier: Option<&str>, ext: &str) -> Result<()> {
+    if classifier.is_some_and(|c| !c.is_empty() && !part_ok(c, "+")) || !part_ok(ext, "") {
+        bail!("classifier {:?} / type {ext:?}: unexpected characters", classifier.unwrap_or(""));
+    }
+    Ok(())
+}
+
 /// Path of a file of an artifact version, relative to the repository root.
 pub fn file_rel(gav: &Gav, classifier: Option<&str>, ext: &str) -> String {
     let (g, a, v) = gav;
@@ -377,7 +407,7 @@ struct Store {
 }
 
 fn url(ctx: &Ctx<'_>, rel: &str) -> Result<Url> {
-    Ok(ctx.base.join(rel)?)
+    ctx.url(rel)
 }
 
 /// Fetch an immutable file and its `.sha1`, check one against the other, and schedule
@@ -416,6 +446,7 @@ fn effective<'a>(ctx: &'a Ctx<'a>, store: &'a Store, gav: Gav, depth: u8) -> Fut
         if depth > 30 {
             bail!("{}:{}:{}: parent or import chain too deep", gav.0, gav.1, gav.2);
         }
+        check_gav(&gav)?;
         let rel = file_rel(&gav, None, "pom");
         let Some(data) = checked(ctx, store, &rel).await? else {
             bail!("{}:{}:{}: POM not found ({rel})", gav.0, gav.1, gav.2);
@@ -497,6 +528,7 @@ fn effective<'a>(ctx: &'a Ctx<'a>, store: &'a Store, gav: Gav, depth: u8) -> Fut
 
 /// The newest release of an artifact, from its upstream `maven-metadata.xml`.
 async fn latest(ctx: &Ctx<'_>, g: &str, a: &str) -> Result<String> {
+    check_gav(&(g.to_string(), a.to_string(), "0".to_string()))?;
     let u = url(ctx, &format!("{}/{a}/maven-metadata.xml", g.replace('.', "/")))?;
     let Some((_, data)) = ctx.fetch(&u).await? else { bail!("maven: {g}:{a} not found ({u})") };
     let (vs, release) = metadata_versions(&data);
@@ -571,6 +603,14 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
             if typ != "pom" && !(c.typ.is_none() && eff.packaging == "pom") {
                 let (ext, implied) = type_ext(&typ);
                 let cl = c.classifier.clone().or(implied.map(String::from));
+                if let Err(e) = check_file_parts(cl.as_deref(), ext) {
+                    if roots.contains(&c.gav) {
+                        return Err(e.context(format!("{}:{}:{}", c.gav.0, c.gav.1, c.gav.2)));
+                    }
+                    ctx.warn(format!("{}:{}:{}: {e:#} (artifact skipped)", c.gav.0, c.gav.1, c.gav.2));
+                    skipped += 1;
+                    continue;
+                }
                 artifacts.push((c.gav.clone(), cl, ext.to_string()));
             }
             if !follow {
@@ -740,6 +780,38 @@ fn chrono_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostile_coordinates_are_refused() {
+        let g = |g: &str, a: &str, v: &str| check_gav(&(g.into(), a.into(), v.into()));
+        assert!(g("org.apache.maven.plugins", "maven-compiler-plugin", "3.13.0").is_ok());
+        assert!(g("com.google.guava", "guava", "33.3.1-jre").is_ok());
+        assert!(g("org.x", "lib_2.13", "1.0+build.5").is_ok());
+        for bad in [
+            "http:localhost:9002",
+            "//localhost:9002/x",
+            "https://h",
+            "..",
+            "a..b",
+            ".a",
+            "a/b",
+            "a\\b",
+            "",
+            "a b",
+            "a?b",
+            "a#b",
+            "a%2fb",
+            "a@b",
+        ] {
+            assert!(g(bad, "a", "1").is_err(), "group {bad:?}");
+            assert!(g("g", bad, "1").is_err(), "artifact {bad:?}");
+            assert!(g("g", "a", bad).is_err(), "version {bad:?}");
+        }
+        assert!(check_file_parts(Some("sources"), "jar").is_ok());
+        assert!(check_file_parts(None, "tar.gz").is_ok());
+        assert!(check_file_parts(Some("../x"), "jar").is_err());
+        assert!(check_file_parts(None, "jar/../../x").is_err());
+    }
 
     #[test]
     fn coordinates() {
