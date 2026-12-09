@@ -317,6 +317,31 @@ pub struct Config {
     /// Settings for `cheval daemon`.
     #[serde(default)]
     pub daemon: Daemon,
+    /// Signing bundles (sending side) and what to accept (receiving side).
+    #[serde(default)]
+    pub bundle: Bundle,
+}
+
+/// `[bundle]`: who may feed this mirror. A bundle rewrites the mirror it is applied to,
+/// Release files and all, so the receiving side takes only bundles signed by a key it
+/// was given, and only from the sender's chain it knows.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Bundle {
+    /// Sending side: the secret key `bundle create` signs with (from `cheval bundle keygen`).
+    pub signing_key: Option<PathBuf>,
+    /// Receiving side: public key files, or directories of `*.pub` files, whose signatures
+    /// `bundle apply` and `ingest` accept.
+    #[serde(default)]
+    pub trusted_keys: Vec<PathBuf>,
+    /// Receiving side: also apply bundles that carry no signature. Off by default; for
+    /// senders older than cheval 0.9, or where the transfer path itself is trusted.
+    #[serde(default)]
+    pub allow_unsigned: bool,
+    /// Receiving side (`ingest`): the chain ids accepted here. Empty: the first chain that
+    /// arrives is the one, and any other must be listed here (or given to `--accept-chain`).
+    #[serde(default)]
+    pub chains: Vec<String>,
 }
 
 fn d_interval() -> u64 {
@@ -717,6 +742,12 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let g = &self.global;
+        for c in &self.bundle.chains {
+            if c.is_empty() || c.len() > 64 || !c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+            {
+                bail!("bundle.chains: {c:?} is not a chain id (see the `chain` a bundle reports when it is made)");
+            }
+        }
         if g.threads == 0 || g.per_host == 0 || g.repo_parallel == 0 {
             bail!("threads, per_host and repo_parallel must be at least 1");
         }

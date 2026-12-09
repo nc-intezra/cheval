@@ -495,6 +495,8 @@ dependencies = [
  "anyhow",
  "cheval-core",
  "chrono",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
  "hex",
  "serde",
  "serde_json",

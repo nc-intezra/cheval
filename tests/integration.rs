@@ -414,6 +414,18 @@ fn deb_path(mirror: &Path, name: &str, ver: &str) -> PathBuf {
     mirror.join(format!("pool/main/{}/{name}/{name}_{ver}_amd64.deb", &name[..1]))
 }
 
+/// For tests of what a bundle does once it is accepted: who made it is tested on its own.
+fn unsigned() -> cheval::sign::Trust {
+    cheval::sign::Trust::unsigned()
+}
+
+/// A fresh signing key in `dir`: (secret key file, the trust that accepts it).
+fn bundle_key(dir: &Path, name: &str) -> (PathBuf, cheval::sign::Trust) {
+    let path = dir.join(name);
+    let pub_path = cheval::sign::SecretKey::generate().unwrap().save(&path, name).unwrap();
+    (path, cheval::sign::Trust::load(&[pub_path], false).unwrap())
+}
+
 // ---------------------------------------------------------------- tests
 
 #[tokio::test]
@@ -819,7 +831,7 @@ async fn offline_bundles_round_trip() {
 
     let b1 = base.path().join("b1.tar");
     cheval::bundle::create(&cfg.global, &b1, false, None).unwrap();
-    cheval::bundle::apply(&b1, &far.path().join("mirror"), false).unwrap();
+    cheval::bundle::apply(&b1, &far.path().join("mirror"), false, &unsigned()).unwrap();
     let far_cfg: Config =
         toml::from_str(&format!("[global]\nbase_path = {:?}\n{}", far.path().to_str().unwrap(), repo(&srv.url, "")))
             .unwrap();
@@ -835,7 +847,7 @@ async fn offline_bundles_round_trip() {
     let b2 = base.path().join("b2.tar");
     cheval::bundle::create(&cfg.global, &b2, false, None).unwrap();
     assert!(std::fs::metadata(&b2).unwrap().len() < std::fs::metadata(&b1).unwrap().len());
-    cheval::bundle::apply(&b2, &far.path().join("mirror"), false).unwrap();
+    cheval::bundle::apply(&b2, &far.path().join("mirror"), false, &unsigned()).unwrap();
     let fm = far.path().join("mirror/t");
     assert!(deb_path(&fm, "alpha", "1.1").is_file());
     assert!(!deb_path(&fm, "alpha", "1.0").exists() && !deb_path(&fm, "beta", "1.0").exists());
@@ -856,7 +868,7 @@ async fn offline_bundles_round_trip() {
         }
         t.finish().unwrap();
     }
-    assert!(cheval::bundle::apply(&evil, &far.path().join("mirror"), false).is_err());
+    assert!(cheval::bundle::apply(&evil, &far.path().join("mirror"), false, &unsigned()).is_err());
     assert!(!far.path().join("escape").exists());
 }
 
@@ -1424,7 +1436,7 @@ async fn bundles_of_single_repositories() {
     let listed = files_in(&tar("a1.tar"));
     assert!(listed.iter().any(|f| f == "a/dists/stable/Release") && listed.iter().any(|f| f.starts_with("a/pool/")));
     assert!(!listed.iter().any(|f| f.starts_with("b/")), "{listed:?}");
-    cheval::bundle::apply(&tar("a1.tar"), &fm, false).unwrap();
+    cheval::bundle::apply(&tar("a1.tar"), &fm, false, &unsigned()).unwrap();
     assert!(deb_path(&fm.join("a"), "alpha", "1.0").is_file() && !fm.join("b").exists());
 
     // Repositories sharing a directory cannot be split; unknown names are errors.
@@ -1440,7 +1452,7 @@ async fn bundles_of_single_repositories() {
     let listed = files_in(&tar("all1.tar"));
     assert!(listed.iter().any(|f| f.starts_with("b/pool/")));
     assert!(!listed.iter().any(|f| f.starts_with("a/")), "a was already sent: {listed:?}");
-    cheval::bundle::apply(&tar("all1.tar"), &fm, false).unwrap();
+    cheval::bundle::apply(&tar("all1.tar"), &fm, false, &unsigned()).unwrap();
     assert!(deb_path(&fm.join("b"), "beta", "1.0").is_file());
 
     // Both upstreams change. A bundle of b (with its sibling) carries b's change and b's
@@ -1454,7 +1466,7 @@ async fn bundles_of_single_repositories() {
     sync_ok(base.path(), &repos).await;
     cheval::bundle::create_only(&cfg, &only(&["b", "b-again"]), &tar("b2.tar"), false, None).unwrap();
     assert!(!files_in(&tar("b2.tar")).iter().any(|f| f.starts_with("a/")));
-    cheval::bundle::apply(&tar("b2.tar"), &fm, false).unwrap();
+    cheval::bundle::apply(&tar("b2.tar"), &fm, false, &unsigned()).unwrap();
     assert!(deb_path(&fm.join("b"), "beta", "1.1").is_file() && !deb_path(&fm.join("b"), "beta", "1.0").exists());
     assert!(deb_path(&fm.join("a"), "alpha", "1.0").is_file() && deb_path(&fm.join("a"), "apple", "1.0").is_file());
     assert!(!deb_path(&fm.join("a"), "alpha", "1.1").exists());
@@ -1463,7 +1475,7 @@ async fn bundles_of_single_repositories() {
     // deletions, and nothing of b again. The far side then verifies in full.
     cheval::bundle::create(&cfg.global, &tar("all2.tar"), false, None).unwrap();
     assert!(!files_in(&tar("all2.tar")).iter().any(|f| f.starts_with("b/")));
-    cheval::bundle::apply(&tar("all2.tar"), &fm, false).unwrap();
+    cheval::bundle::apply(&tar("all2.tar"), &fm, false, &unsigned()).unwrap();
     assert!(deb_path(&fm.join("a"), "alpha", "1.1").is_file());
     assert!(!deb_path(&fm.join("a"), "alpha", "1.0").exists() && !deb_path(&fm.join("a"), "apple", "1.0").exists());
     let far_cfg: Config =
@@ -1491,12 +1503,12 @@ async fn bundles_of_single_repositories() {
     };
     let info = br#"{"format":1,"scope":["a"],"repos":["a"]}"#;
     let stray = forge("stray.tar", &[(".cheval-bundle/info.json", info), ("b/pool/evil.deb", b"x")]);
-    assert!(cheval::bundle::apply(&stray, &fm, false).is_err());
+    assert!(cheval::bundle::apply(&stray, &fm, false, &unsigned()).is_err());
     assert!(!fm.join("b/pool/evil.deb").exists());
     let victim = deb_path(&fm.join("b"), "beta", "1.1");
     let rel = victim.strip_prefix(&fm).unwrap().to_string_lossy().into_owned();
     let wipe = forge("wipe.tar", &[(".cheval-bundle/info.json", info), (".cheval-bundle/delete", rel.as_bytes())]);
-    cheval::bundle::apply(&wipe, &fm, false).unwrap();
+    cheval::bundle::apply(&wipe, &fm, false, &unsigned()).unwrap();
     assert!(victim.is_file(), "a deletion outside the bundle's directories must be ignored");
 }
 
@@ -1559,6 +1571,7 @@ async fn bundles_keep_hard_links_and_can_be_compressed() {
         hard_links: links,
         compress,
         checksum_file: true,
+        signing_key: None,
         progress: cheval::meter::Progress::Auto,
     };
     let (plain, zst, copies) = (base.path().join("b.tar"), base.path().join("b.tar.zst"), base.path().join("c.tar"));
@@ -1577,7 +1590,7 @@ async fn bundles_keep_hard_links_and_can_be_compressed() {
     // Every variant applies to a mirror that verifies; the linked ones keep the links.
     for (bundle, keeps_links) in [(&plain, true), (&zst, true), (&copies, false)] {
         let far = tempfile::tempdir().unwrap();
-        cheval::bundle::apply(bundle, &far.path().join("mirror"), false).unwrap();
+        cheval::bundle::apply(bundle, &far.path().join("mirror"), false, &unsigned()).unwrap();
         assert!(cheval::verify::run(&far_cfg(far.path()), &[], true).unwrap(), "{}", bundle.display());
         let rel = linked[0].strip_prefix(&mirror).unwrap();
         assert_eq!(nlink(&far.path().join("mirror").join(rel)) > 1, keeps_links, "{}", bundle.display());
@@ -1607,9 +1620,9 @@ async fn bundles_keep_hard_links_and_can_be_compressed() {
     std::fs::create_dir_all(fm.join("b")).unwrap();
     std::fs::write(fm.join("b/secret"), "other repository").unwrap();
     let missing = forge("l1.tar", "", ("t/x", "t/not-there"));
-    assert!(cheval::bundle::apply(&missing, &fm, false).is_err());
+    assert!(cheval::bundle::apply(&missing, &fm, false, &unsigned()).is_err());
     let outside = forge("l2.tar", r#","scope":["t"],"repos":["t"]"#, ("t/x", "b/secret"));
-    assert!(cheval::bundle::apply(&outside, &fm, false).is_err());
+    assert!(cheval::bundle::apply(&outside, &fm, false, &unsigned()).is_err());
     assert!(!fm.join("t/x").exists());
     let newer = base.path().join("newer.tar");
     {
@@ -1622,7 +1635,7 @@ async fn bundles_keep_hard_links_and_can_be_compressed() {
         t.append_data(&mut h, ".cheval-bundle/info.json", &info[..]).unwrap();
         t.finish().unwrap();
     }
-    let err = cheval::bundle::apply(&newer, &fm, false).unwrap_err().to_string();
+    let err = cheval::bundle::apply(&newer, &fm, false, &unsigned()).unwrap_err().to_string();
     assert!(err.contains("newer cheval"), "{err}");
     assert!(cheval::bundle::create_with(&cfg, &[], &base.path().join("x"), &opts("m4", true, Some(30))).is_err());
 }
@@ -1647,7 +1660,8 @@ async fn ingest_applies_bundles_in_order_once_they_have_arrived() {
     let far_cfg: Config =
         toml::from_str(&format!("[global]\nbase_path = {:?}\n{r}", far.path().to_str().unwrap())).unwrap();
     let out = |n: u32| base.path().join(format!("b{n}.tar"));
-    let opts = cheval::bundle::CreateOptions::default();
+    let (key, trust) = bundle_key(base.path(), "sender.key");
+    let opts = cheval::bundle::CreateOptions { signing_key: Some(key), ..Default::default() };
     // Six upstream states, one bundle each (the last one full).
     for n in 1..=6u32 {
         let date = format!("Sun, 0{n} Aug 2026 10:00:00 UTC");
@@ -1667,6 +1681,7 @@ async fn ingest_applies_bundles_in_order_once_they_have_arrived() {
     let send = |n: u32, as_name: &str| {
         std::fs::copy(out(n), drop.path().join(as_name)).unwrap();
         std::fs::copy(cheval::bundle::checksum_path(&out(n)), drop.path().join(format!("{as_name}.sha256"))).unwrap();
+        std::fs::copy(cheval::sign::sig_path(&out(n)), drop.path().join(format!("{as_name}.sig"))).unwrap();
     };
     let fm = far_cfg.global.mirror_path();
     let new = |gap_wait: Duration| {
@@ -1685,6 +1700,8 @@ async fn ingest_applies_bundles_in_order_once_they_have_arrived() {
                 verify: VerifyAfter::Full,
                 once: false,
                 interval: Duration::from_secs(1),
+                trust: trust.clone(),
+                accept_chains: Vec::new(),
             },
             Some(far_cfg.clone()),
         )
@@ -1711,6 +1728,7 @@ async fn ingest_applies_bundles_in_order_once_they_have_arrived() {
     assert!(deb_path(&fm.join("t"), "alpha", "1.3").is_file());
     assert!(!deb_path(&fm.join("t"), "alpha", "1.2").exists(), "deletions applied");
     assert!(!drop.path().join("z.tar").exists() && !drop.path().join("z.tar.sha256").exists());
+    assert!(!drop.path().join("z.tar.sig").exists() && drop.path().join("done/c.tar.sig").exists());
     // Only the newest two applied bundles are kept.
     assert!(!drop.path().join("done/z.tar").exists() && drop.path().join("done/c.tar").exists());
     assert!(drop.path().join("d.tar.partial").exists(), "temp names are left alone");
@@ -1725,6 +1743,7 @@ async fn ingest_applies_bundles_in_order_once_they_have_arrived() {
     let bytes = std::fs::read(out(4)).unwrap();
     std::fs::write(drop.path().join("d.tar"), &bytes[..bytes.len() / 2]).unwrap();
     std::fs::copy(cheval::bundle::checksum_path(&out(4)), drop.path().join("d.tar.sha256")).unwrap();
+    std::fs::copy(cheval::sign::sig_path(&out(4)), drop.path().join("d.tar.sig")).unwrap();
     let p = ing.pass().unwrap();
     assert!(p.applied.is_empty() && p.failed.is_empty(), "first mismatch: maybe still arriving {p:?}");
     let p = ing.pass().unwrap();
@@ -1745,6 +1764,7 @@ async fn ingest_applies_bundles_in_order_once_they_have_arrived() {
     let chain = rec["chains"].as_object().unwrap().values().next().unwrap().clone();
     assert_eq!(chain["applied"], 5);
     assert_eq!(chain["missing"], serde_json::json!([4]));
+    assert_eq!(chain["key"], serde_json::json!(trust.keys[0].id), "the record says who signed");
 
     // A full bundle (6) puts everything right and clears the gap.
     send(6, "f.tar");
@@ -1774,6 +1794,8 @@ async fn ingest_applies_bundles_in_order_once_they_have_arrived() {
                 verify: VerifyAfter::Off,
                 once: true,
                 interval: Duration::from_secs(1),
+                trust: trust.clone(),
+                accept_chains: Vec::new(),
             },
             None
         )
@@ -2286,7 +2308,7 @@ async fn crates_are_mirrored_with_dependencies_and_the_index_lists_only_what_is_
     let cfg = cfg_of(base.path(), &entry);
     let tar = base.path().join("c.tar");
     cheval::bundle::create_only(&cfg, &["crates".to_string()], &tar, false, None).unwrap();
-    cheval::bundle::apply(&tar, &far.path().join("mirror"), false).unwrap();
+    cheval::bundle::apply(&tar, &far.path().join("mirror"), false, &unsigned()).unwrap();
     let fm = far.path().join("mirror").join(&host);
     assert!(fm.join("index/config.json").is_file() && fm.join("dl/anchor/2.0.0/download").is_file());
 }
@@ -2573,7 +2595,11 @@ async fn names_in_registry_metadata_cannot_send_requests_elsewhere() {
         "org.app",
         "app",
         "1.0",
-        &format!("<dependencies>{}{}</dependencies>", dep(&evil_group, "a", Some("1"), ""), dep("org.w", "ok", Some("1"), "")),
+        &format!(
+            "<dependencies>{}{}</dependencies>",
+            dep(&evil_group, "a", Some("1"), ""),
+            dep("org.w", "ok", Some("1"), "")
+        ),
     );
     mvn_artifact(u, "org.w", "ok", "1", "");
     let e = format!(
@@ -2622,4 +2648,277 @@ async fn redirects_into_private_networks_are_refused() {
 
     sync_ok(base.path(), &repo(&origin.url, "allow_private_redirects = true")).await;
     assert!(deb_path(&base.path().join("mirror/t"), "alpha", "1.0").is_file());
+}
+
+// ---------------------------------------------------------------- bundle origin (CHV-01)
+
+/// Write a tar the way an outsider would: any chain id, any content.
+fn forged_bundle(path: &Path, chain: &str, sequence: u64, files: &[(&str, &[u8])], delete: &str) {
+    let mut b = tar::Builder::new(std::fs::File::create(path).unwrap());
+    let mut add = |name: &str, data: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, name, data).unwrap();
+    };
+    let info = serde_json::json!({
+        "format": 1, "created": "2026-12-01T00:00:00Z", "files": files.len(), "bytes": 0, "deletions": 0,
+        "chain": chain, "sequence": sequence, "full": true, "whole": true,
+    });
+    add(".cheval-bundle/info.json", info.to_string().as_bytes());
+    for (name, data) in files {
+        add(name, data);
+    }
+    add(".cheval-bundle/delete", delete.as_bytes());
+    b.finish().unwrap();
+    drop(b);
+    // The checksum file is no obstacle: anyone can write one.
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(cheval::bundle::checksum_path(path), format!("{}  {name}\n", sha256(&std::fs::read(path).unwrap())))
+        .unwrap();
+}
+
+/// Every regular file below `dir`, with its content: to show a refused bundle changed nothing.
+fn snapshot_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<(String, Vec<u8>)> = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| (e.path().strip_prefix(dir).unwrap().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn only_bundles_signed_by_a_trusted_key_are_applied() {
+    let (up, base, far, d) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    Fixture::default().build(&up.path().join("repo"), "stable", &[pkg("alpha", "1.0")]);
+    let srv = serve(up.path().to_path_buf()).await;
+    let r = repo(&srv.url, "");
+    sync_ok(base.path(), &r).await;
+    let (key, trust) = bundle_key(d.path(), "site-a.key");
+    let (_, other) = bundle_key(d.path(), "someone-else.key");
+    // The sending side's configuration names the key; `bundle create` signs with it.
+    let cfg: Config = toml::from_str(&format!(
+        "[global]\nbase_path = {:?}\n[bundle]\nsigning_key = {:?}\n{r}",
+        base.path().to_str().unwrap(),
+        key.to_str().unwrap()
+    ))
+    .unwrap();
+    let b1 = d.path().join("b1.tar");
+    cheval::bundle::create_only(&cfg, &[], &b1, false, None).unwrap();
+    let sig = cheval::sign::sig_path(&b1);
+    assert!(sig.is_file(), "a signature file is written beside the bundle");
+    let fm = far.path().join("mirror");
+    let apply = |b: &Path, t: &cheval::sign::Trust| cheval::bundle::apply(b, &fm, false, t);
+
+    // Refused, each time before a single file is written:
+    // signed by a key this side does not trust,
+    let e = apply(&b1, &other).unwrap_err().to_string();
+    assert!(e.contains("not trusted here"), "{e}");
+    // no trusted keys at all,
+    let e = apply(&b1, &cheval::sign::Trust::default()).unwrap_err().to_string();
+    assert!(e.contains("no trusted keys"), "{e}");
+    // the signature of another bundle,
+    let forged = d.path().join("forged.tar");
+    forged_bundle(&forged, "feedfacefeedface", 1, &[("t/dists/stable/InRelease", b"not from upstream")], "");
+    std::fs::copy(&sig, cheval::sign::sig_path(&forged)).unwrap();
+    let e = apply(&forged, &trust).unwrap_err().to_string();
+    assert!(e.contains("different content"), "{e}");
+    // one byte changed after signing,
+    let altered = d.path().join("altered.tar");
+    let mut bytes = std::fs::read(&b1).unwrap();
+    let at = bytes.len() / 2;
+    bytes[at] ^= 1;
+    std::fs::write(&altered, bytes).unwrap();
+    std::fs::copy(&sig, cheval::sign::sig_path(&altered)).unwrap();
+    assert!(apply(&altered, &trust).is_err());
+    // and no signature at all.
+    let bare = d.path().join("bare.tar");
+    std::fs::copy(&b1, &bare).unwrap();
+    let e = apply(&bare, &trust).unwrap_err().to_string();
+    assert!(e.contains("not signed") && e.contains("allow_unsigned"), "{e}");
+    assert!(!fm.exists() || snapshot_of(&fm).is_empty(), "a refused bundle wrote something");
+
+    // Accepted: the real thing, with its signature and the sender's key.
+    apply(&b1, &trust).unwrap();
+    assert!(deb_path(&fm.join("t"), "alpha", "1.0").is_file());
+    // Compressed bundles are signed and checked the same way (the signature is over the file).
+    let zst = d.path().join("b.tar.zst");
+    let o = cheval::bundle::CreateOptions {
+        full: true,
+        compress: Some(3),
+        manifest: Some(d.path().join("zst.tsv")),
+        ..Default::default()
+    };
+    cheval::bundle::create_with(&cfg, &[], &zst, &o).unwrap();
+    apply(&zst, &trust).unwrap();
+    assert!(apply(&zst, &other).is_err());
+    // Unsigned bundles only where this side says so; a wrong signature is refused even then.
+    let lenient = cheval::sign::Trust { allow_unsigned: true, ..trust.clone() };
+    apply(&bare, &lenient).unwrap();
+    assert!(apply(&altered, &lenient).is_err());
+
+    // A file swapped between check and apply is caught, and its deletions are not carried out.
+    let victim = "t/pool/main/a/alpha/alpha_1.0_amd64.deb";
+    let swapped = d.path().join("swapped.tar");
+    forged_bundle(&swapped, "feedfacefeedface", 2, &[("t/pool/x", b"x")], &format!("{victim}\n"));
+    let e = cheval::bundle::apply_verified(&swapped, &fm, false, cheval::meter::Progress::Off, Some(&"0".repeat(64)))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("changed between its check and its apply"), "{e}");
+    assert!(fm.join(victim).is_file());
+}
+
+#[tokio::test]
+async fn ingest_takes_no_bundle_of_unknown_origin_or_chain() {
+    use cheval::ingest::{Ingest, IngestOptions, VerifyAfter};
+    use std::time::Duration;
+    let (up, base, far, drop, d) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let root = up.path().join("repo");
+    Fixture::default().build(&root, "stable", &[pkg("alpha", "1.0")]);
+    let srv = serve(up.path().to_path_buf()).await;
+    let r = repo(&srv.url, "");
+    sync_ok(base.path(), &r).await;
+    let (key, trust) = bundle_key(d.path(), "site-a.key");
+    let cfg: Config =
+        toml::from_str(&format!("[global]\nbase_path = {:?}\n{r}", base.path().to_str().unwrap())).unwrap();
+    let fm = far.path().join("mirror");
+    let new = |trust: &cheval::sign::Trust, gap_wait: Duration, accept: &[&str]| {
+        Ingest::new(
+            IngestOptions {
+                drop: drop.path().to_path_buf(),
+                dest: fm.clone(),
+                done: drop.path().join("done"),
+                failed: drop.path().join("failed"),
+                state: far.path().join("state/ingest"),
+                settle: Duration::ZERO,
+                require_checksum: false,
+                gap_wait,
+                keep_done: 5,
+                keep_deleted: false,
+                verify: VerifyAfter::Off,
+                once: false,
+                interval: Duration::from_secs(1),
+                trust: trust.clone(),
+                accept_chains: accept.iter().map(|s| s.to_string()).collect(),
+            },
+            None,
+        )
+        .unwrap()
+    };
+    let reason = |name: &str| std::fs::read_to_string(drop.path().join(format!("failed/{name}.reason"))).unwrap();
+    let send = |from: &Path, as_name: &str, with_sig: bool| {
+        std::fs::copy(from, drop.path().join(as_name)).unwrap();
+        std::fs::copy(cheval::bundle::checksum_path(from), drop.path().join(format!("{as_name}.sha256"))).unwrap();
+        if with_sig {
+            std::fs::copy(cheval::sign::sig_path(from), drop.path().join(format!("{as_name}.sig"))).unwrap();
+        }
+    };
+
+    // The finding as it was reproduced: a hand-made tar with a made-up chain id and a matching
+    // .sha256. It waits for a signature that never comes, then goes to failed/; nothing is written.
+    let forged = d.path().join("forged.tar");
+    forged_bundle(&forged, "0123456789abcdef", 1, &[("t/dists/stable/InRelease", b"attacker's index")], "");
+    send(&forged, "forged.tar", false);
+    let mut ing = new(&trust, Duration::from_secs(3600), &[]);
+    let p = ing.pass().unwrap();
+    assert!(p.applied.is_empty() && p.failed.is_empty(), "{p:?}");
+    assert!(p.waiting.iter().any(|w| w.contains("no signature file")), "{p:?}");
+    std::mem::drop(ing);
+    let mut ing = new(&trust, Duration::ZERO, &[]);
+    let p = ing.pass().unwrap();
+    assert_eq!(p.failed, vec!["forged.tar"], "{p:?}");
+    assert!(reason("forged.tar").contains("unsigned bundles are not applied"));
+    // The same tar with a signature from a key of the attacker's own.
+    let (evil_key, _) = bundle_key(d.path(), "attacker.key");
+    let digest = sha256(&std::fs::read(&forged).unwrap());
+    std::fs::write(cheval::sign::sig_path(&forged), cheval::sign::SecretKey::load(&evil_key).unwrap().sign(&digest))
+        .unwrap();
+    send(&forged, "forged2.tar", true);
+    let p = ing.pass().unwrap();
+    assert_eq!(p.failed, vec!["forged2.tar"], "{p:?}");
+    assert!(reason("forged2.tar").contains("not trusted here"), "{}", reason("forged2.tar"));
+    assert!(!fm.exists() || snapshot_of(&fm).is_empty(), "a refused bundle wrote something");
+
+    // The sender's own bundle is applied, and its chain becomes the one this side knows.
+    let opts = |m: &str| cheval::bundle::CreateOptions {
+        signing_key: Some(key.clone()),
+        manifest: Some(d.path().join(m)),
+        full: true,
+        ..Default::default()
+    };
+    let b1 = d.path().join("b1.tar");
+    cheval::bundle::create_with(&cfg, &[], &b1, &opts("for-this-site.tsv")).unwrap();
+    send(&b1, "b1.tar", true);
+    let p = ing.pass().unwrap();
+    assert_eq!(p.applied, vec!["b1.tar"], "{p:?}");
+    let before = snapshot_of(&fm);
+
+    // A bundle the same sender made for another site (another manifest, so another chain) is
+    // genuine and correctly signed, and still not for here: its numbering starts over, so
+    // taking it would let an older state replace a newer one.
+    let b2 = d.path().join("b2.tar");
+    cheval::bundle::create_with(&cfg, &[], &b2, &opts("for-another-site.tsv")).unwrap();
+    let other_chain = cheval::bundle::read_info(&b2).unwrap().chain.unwrap();
+    send(&b2, "b2.tar", true);
+    let p = ing.pass().unwrap();
+    assert_eq!(p.failed, vec!["b2.tar"], "{p:?}");
+    assert!(reason("b2.tar").contains("is not one this side accepts") && reason("b2.tar").contains("--accept-chain"));
+    assert_eq!(snapshot_of(&fm), before);
+
+    // Told to accept that chain (the sender did start a new one), it is taken, and remembered.
+    std::mem::drop(ing);
+    let mut ing = new(&trust, Duration::ZERO, &[&other_chain]);
+    send(&b2, "b2.tar", true);
+    let p = ing.pass().unwrap();
+    assert_eq!(p.applied, vec!["b2.tar"], "{p:?}");
+    let rec: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(far.path().join("state/ingest/ingest.json")).unwrap()).unwrap();
+    assert_eq!(rec["chains"].as_object().unwrap().len(), 2);
+    assert_eq!(rec["accepted_chains"], serde_json::json!([other_chain]));
+    assert_eq!(rec["last"]["key"], serde_json::json!(trust.keys[0].id));
+
+    // Where unsigned bundles are allowed (old senders), the forged tar is what it always was.
+    std::mem::drop(ing);
+    let far2 = tempfile::tempdir().unwrap();
+    let lenient = cheval::sign::Trust { keys: Vec::new(), allow_unsigned: true };
+    let _ = std::fs::remove_file(cheval::sign::sig_path(&forged));
+    send(&forged, "forged3.tar", false);
+    let mut ing = Ingest::new(
+        IngestOptions {
+            drop: drop.path().to_path_buf(),
+            dest: far2.path().join("mirror"),
+            done: drop.path().join("done"),
+            failed: drop.path().join("failed"),
+            state: far2.path().join("state/ingest"),
+            settle: Duration::ZERO,
+            require_checksum: false,
+            gap_wait: Duration::ZERO,
+            keep_done: 5,
+            keep_deleted: false,
+            verify: VerifyAfter::Off,
+            once: false,
+            interval: Duration::from_secs(1),
+            trust: lenient,
+            accept_chains: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let p = ing.pass().unwrap();
+    assert_eq!(p.applied, vec!["forged3.tar"], "{p:?}");
 }

@@ -6,7 +6,12 @@
 #   journalctl -u cheval-ingest -f        # what it does; the record is <state>/ingest/ingest.json
 #
 # Reads /etc/cheval/cheval.toml (a copy of the sending side's, with base_path set for this
-# host) for the mirror location and to verify after each bundle. The cheval user needs write
+# host) for the mirror location and to verify after each bundle. Bundles are applied only
+# when signed by a key in `trusted_keys` of its [bundle] section: put the sender's
+# bundle-signing.key.pub in /etc/cheval/bundle-keys/ and set
+#   [bundle]
+#   trusted_keys = ["/etc/cheval/bundle-keys"]
+# Until then every bundle is refused (see the journal). The cheval user needs write
 # access to the drop folder (bundles are moved to done/ and failed/ inside it) and the mirror.
 #
 # To change options:

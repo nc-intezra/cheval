@@ -3,6 +3,7 @@
 //! consistent (packages first, indices next, Release files last, deletions at the end).
 use crate::config::{Config, Global};
 use crate::meter::{Counters, Counting, Meter, Progress};
+use crate::sign::{self, Trust};
 use crate::util::{HashAlgo, hash_file, human_bytes, safe_rel_path};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -253,6 +254,9 @@ pub struct CreateOptions {
     /// Also write `OUT.sha256` (in `sha256sum` format) once the bundle is complete, so a
     /// receiver such as `cheval ingest` knows the transfer finished and arrived intact.
     pub checksum_file: bool,
+    /// Secret key to sign the bundle with (`OUT.sig`); `None`: `signing_key` of the
+    /// configuration's `[bundle]`, and without that the bundle is not signed.
+    pub signing_key: Option<PathBuf>,
     /// Progress on stderr while scanning and writing (see [`crate::meter`]).
     pub progress: Progress,
 }
@@ -265,6 +269,7 @@ impl Default for CreateOptions {
             hard_links: true,
             compress: None,
             checksum_file: true,
+            signing_key: None,
             progress: Progress::Auto,
         }
     }
@@ -283,12 +288,16 @@ pub fn create(g: &Global, out: &Path, full: bool, manifest: Option<PathBuf>) -> 
 /// whole-mirror bundles can be mixed freely without sending anything twice or missing a change.
 pub fn create_only(cfg: &Config, only: &[String], out: &Path, full: bool, manifest: Option<PathBuf>) -> Result<()> {
     let opts = CreateOptions { full, manifest, ..Default::default() };
-    create_scoped(&cfg.global, &resolve_scope(cfg, only)?, out, &opts)
+    create_with(cfg, only, out, &opts)
 }
 
 /// [`create_only`] with every option.
 pub fn create_with(cfg: &Config, only: &[String], out: &Path, opts: &CreateOptions) -> Result<()> {
-    create_scoped(&cfg.global, &resolve_scope(cfg, only)?, out, opts)
+    let mut opts = opts.clone();
+    if opts.signing_key.is_none() {
+        opts.signing_key = cfg.bundle.signing_key.clone();
+    }
+    create_scoped(&cfg.global, &resolve_scope(cfg, only)?, out, &opts)
 }
 
 /// A file that hashes (SHA-256) everything written to it, so the bundle's checksum file
@@ -376,6 +385,8 @@ fn create_scoped(g: &Global, scope: &Scope, out: &Path, opts: &CreateOptions) ->
     {
         bail!("compression level {l}: use 1 (fastest) to 19 (smallest)");
     }
+    // Read the key before any work: a bundle that cannot be signed is not worth writing.
+    let signer = opts.signing_key.as_deref().map(sign::SecretKey::load).transpose()?;
     let _lock = crate::lock::lock(g)?; // a consistent view: never bundle mid-sync
     let root = g.mirror_path();
     if !root.is_dir() {
@@ -496,6 +507,18 @@ fn create_scoped(g: &Global, scope: &Scope, out: &Path, opts: &CreateOptions) ->
     } else {
         let _ = std::fs::remove_file(&sidecar); // never leave a stale one beside a new bundle
     }
+    // The signature: over the SHA-256 of the finished file, so over every byte of it.
+    let sig_file = sign::sig_path(out);
+    match &signer {
+        Some(k) => {
+            let tmp_sig = sig_file.with_extension("sig.partial");
+            std::fs::write(&tmp_sig, k.sign(&digest))?;
+            std::fs::rename(&tmp_sig, &sig_file)?;
+        }
+        None => {
+            let _ = std::fs::remove_file(&sig_file);
+        }
+    }
     std::fs::rename(&tmp, out)?;
     let written = std::fs::metadata(out)?.len();
     // Replace this bundle's part of the record; everything else stays as it was.
@@ -526,22 +549,76 @@ fn create_scoped(g: &Global, scope: &Scope, out: &Path, opts: &CreateOptions) ->
         "sequence {sequence} of chain {chain}{}",
         if opts.checksum_file { format!("; checksum in {}", sidecar.display()) } else { String::new() }
     );
+    match &signer {
+        Some(k) => println!(
+            "signed with key {}: send {} along with the bundle",
+            k.public("").id,
+            sig_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        ),
+        None => eprintln!(
+            "warning: this bundle is not signed; a receiving cheval 0.9 refuses it unless told to allow \
+             unsigned bundles. Run `cheval bundle keygen` and set `signing_key` in [bundle]."
+        ),
+    }
     Ok(())
 }
 
-/// Apply a bundle to `dest` (a mirror directory). Entries are trusted no further than
-/// their paths can be validated: only regular files inside `dest` are ever written.
-pub fn apply(bundle: &Path, dest: &Path, keep_deleted: bool) -> Result<ApplyReport> {
-    apply_with(bundle, dest, keep_deleted, Progress::Auto)
+/// Apply a bundle to `dest` (a mirror directory), if `trust` accepts it.
+///
+/// A bundle rewrites whatever it names below `dest`, signed indices included, so it is
+/// applied only when its signature file (`NAME.sig`) verifies with a trusted key, unless
+/// `trust` allows unsigned bundles. A signed bundle is read once to check it before anything
+/// is written. Beyond that, entries are trusted no further than their paths can be
+/// validated: only regular files inside `dest` are ever written.
+pub fn apply(bundle: &Path, dest: &Path, keep_deleted: bool, trust: &Trust) -> Result<ApplyReport> {
+    apply_with(bundle, dest, keep_deleted, Progress::Auto, trust)
 }
 
 /// [`apply`], choosing whether progress is shown (see [`crate::meter`]).
-pub fn apply_with(bundle: &Path, dest: &Path, keep_deleted: bool, progress: Progress) -> Result<ApplyReport> {
+pub fn apply_with(
+    bundle: &Path,
+    dest: &Path,
+    keep_deleted: bool,
+    progress: Progress,
+    trust: &Trust,
+) -> Result<ApplyReport> {
+    let sig = sign::read_signature(&sign::sig_path(bundle))?;
+    let digest = match &sig {
+        // Nothing to check a signature with, or none to check: the answer needs no read.
+        Some(_) if !trust.keys.is_empty() => Some(check_hashed_with(bundle, progress)?.1),
+        _ => None,
+    };
+    match trust.authenticate(sig.as_ref(), digest.as_deref().unwrap_or(""))? {
+        Some(key) => println!(
+            "{}: signed by key {}{}",
+            bundle.display(),
+            key.id,
+            if key.comment.is_empty() { String::new() } else { format!(" ({})", key.comment) }
+        ),
+        None => {
+            eprintln!("warning: applying {} without a signature check (unsigned bundles are allowed)", bundle.display())
+        }
+    }
+    apply_verified(bundle, dest, keep_deleted, progress, digest.as_deref())
+}
+
+/// Apply a bundle the caller has already decided to accept. With `expect_sha256` (the
+/// digest that decision was made on), the bytes applied must be the bytes that were
+/// checked: a file swapped in between is reported, and its deletions are not carried out.
+pub fn apply_verified(
+    bundle: &Path,
+    dest: &Path,
+    keep_deleted: bool,
+    progress: Progress,
+    expect_sha256: Option<&str>,
+) -> Result<ApplyReport> {
     std::fs::create_dir_all(dest)?;
     let counters = std::sync::Arc::new(Counters::default());
     let file = std::fs::File::open(bundle).with_context(|| format!("opening {}", bundle.display()))?;
     let total = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let (mut ar, compressed) = open_reader(Box::new(Counting { inner: file, count: counters.read.clone() }))?;
+    let state = std::rc::Rc::new(std::cell::RefCell::new((<sha2::Sha256 as sha2::Digest>::new(), 0u64)));
+    let reader = Counting { inner: HashingReader { file, state: state.clone() }, count: counters.read.clone() };
+    let (mut ar, compressed) = open_reader(Box::new(reader))?;
     // Started once the header is read, so its "bundle covers …" line comes first.
     let mut meter: Option<Meter> = None;
     let (mut files, mut bytes, mut links) = (0u64, 0u64, 0u64);
@@ -641,6 +718,36 @@ pub fn apply_with(bundle: &Path, dest: &Path, keep_deleted: bool, progress: Prog
     }
     if !seen_info {
         bail!("{} is not a cheval bundle", bundle.display());
+    }
+    if let Some(want) = expect_sha256 {
+        // Read what is left of the file, so the hash covers all of it.
+        let mut rest = ar.into_inner();
+        let _ = std::io::copy(&mut rest, &mut std::io::sink());
+        drop(rest);
+        let (mut hasher, read) =
+            std::rc::Rc::try_unwrap(state).map_err(|_| anyhow::anyhow!("reader still shared"))?.into_inner();
+        // Anything past the end of the stream, as `check_hashed` counts it.
+        let mut f = std::fs::File::open(bundle)?;
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(read))?;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            sha2::Digest::update(&mut hasher, &buf[..n]);
+        }
+        let got = hex::encode(sha2::Digest::finalize(hasher));
+        if !got.eq_ignore_ascii_case(want) {
+            drop(meter.take());
+            bail!(
+                "{} changed between its check and its apply (it was {want}, now {got}): files of unknown origin \
+                 were written to {}. Apply a full, signed bundle to put the mirror right, and find out who can \
+                 write to the bundle's folder",
+                bundle.display(),
+                dest.display()
+            );
+        }
     }
     let mut removed = 0;
     if !keep_deleted {
@@ -841,6 +948,11 @@ fn check_entries(bundle: &Path, ar: &mut tar::Archive<Box<dyn Read>>, compressed
                     for d in &i.scope {
                         safe_rel_path(d).with_context(|| format!("bundle scope {d:?}"))?;
                     }
+                    if let Some(c) = &i.chain
+                        && !chain_id_ok(c)
+                    {
+                        bail!("bundle chain id {c:?} is not one cheval writes");
+                    }
                     info = Some(i);
                 }
                 "delete" => {
@@ -880,6 +992,11 @@ fn check_entries(bundle: &Path, ar: &mut tar::Archive<Box<dyn Read>>, compressed
         bail!("bundle is truncated (its closing deletion list is missing)");
     }
     info.with_context(|| format!("{} is not a cheval bundle", bundle.display()))
+}
+
+/// A chain id as `bundle create` makes them: a short run of letters, digits, `-` and `_`.
+pub fn chain_id_ok(c: &str) -> bool {
+    !c.is_empty() && c.len() <= 64 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
 }
 
 /// `OUT.sha256` beside a bundle.
