@@ -2945,3 +2945,130 @@ async fn probe_reads_the_package_index() {
     let seen = srv.state.seen.lock().unwrap().clone();
     assert!(seen.iter().any(|p| p.0.contains("/pool/") && p.0.ends_with(".deb")), "{seen:?}");
 }
+
+// ---------------------------------------------------------------- release upgrades
+
+const UPG: &str = "main/dist-upgrader-all/current";
+
+#[tokio::test]
+async fn ubuntu_release_upgrader_is_mirrored_and_its_signature_enforced() {
+    let Some(g) = gpg() else {
+        eprintln!("gpg not available, skipping");
+        return;
+    };
+    let (up, base) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = up.path().join("repo");
+    Fixture { sign: true, ..Default::default() }.build(&root, "stable", &[pkg("alpha", "1.0")]);
+    let dir = root.join("dists/stable").join(UPG);
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |data: &[u8]| {
+        std::fs::write(dir.join("stable.tar.gz"), data).unwrap();
+        gpg_sign(&[
+            "--detach-sign",
+            "-o",
+            dir.join("stable.tar.gz.gpg").to_str().unwrap(),
+            dir.join("stable.tar.gz").to_str().unwrap(),
+        ]);
+    };
+    put(b"upgrader one");
+    std::fs::write(dir.join("ReleaseAnnouncement"), "notes").unwrap();
+    let srv = serve(up.path().to_path_buf()).await;
+    let key = format!("keyring = {:?}\nverify = \"require\"", g.pubkey.to_str().unwrap());
+    let m = base.path().join("mirror/t/dists/stable").join(UPG);
+
+    // Not an Ubuntu archive, not asked for: left alone.
+    sync_ok(base.path(), &repo(&srv.url, &key)).await;
+    assert!(!m.exists());
+
+    // Asked for: the tool, its signature and the announcements that exist.
+    let entry = repo(&srv.url, &format!("{key}\nrelease_upgrader = true"));
+    let r = sync_ok(base.path(), &entry).await;
+    assert!(r.has_log("release upgrader for stable updated (signed by"));
+    assert_eq!(std::fs::read(m.join("stable.tar.gz")).unwrap(), b"upgrader one");
+    assert!(m.join("stable.tar.gz.gpg").is_file() && m.join("ReleaseAnnouncement").is_file());
+    assert!(!m.join("EOLReleaseAnnouncement").exists());
+
+    // A new tool replaces it; cleanup keeps the directory.
+    put(b"upgrader two");
+    sync_ok(base.path(), &entry).await;
+    assert_eq!(std::fs::read(m.join("stable.tar.gz")).unwrap(), b"upgrader two");
+
+    // A tool that does not match its signature: the run fails, the good copy stays.
+    std::fs::write(dir.join("stable.tar.gz"), b"tampered").unwrap();
+    let r = sync_with(base.path(), &entry, SyncOptions::default()).await.unwrap();
+    assert!(!r.summary.success() && r.has_log("does not match its signature"));
+    assert_eq!(std::fs::read(m.join("stable.tar.gz")).unwrap(), b"upgrader two");
+    assert!(m.join("stable.tar.gz.gpg").is_file());
+}
+
+#[tokio::test]
+async fn ubuntu_archives_get_the_release_upgrader_without_being_asked() {
+    let (up, base) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = up.path().join("repo");
+    for suite in ["noble-updates", "noble-security"] {
+        Fixture::default().build(&root, suite, &[pkg("alpha", "1.0")]);
+        let rel = root.join("dists").join(suite).join("Release");
+        let text =
+            std::fs::read_to_string(&rel).unwrap().replace("Origin: cheval-test", "Origin: Ubuntu\nCodename: noble");
+        std::fs::write(&rel, text).unwrap();
+    }
+    // Like Ubuntu: -updates carries the tool, -security does not.
+    let dir = root.join("dists/noble-updates").join(UPG);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["noble.tar.gz", "noble.tar.gz.gpg", "ReleaseAnnouncement", "ReleaseAnnouncement.html"] {
+        std::fs::write(dir.join(f), f).unwrap();
+    }
+    let srv = serve(up.path().to_path_buf()).await;
+    let entry = |extra: &str| {
+        format!(
+            "[[repo]]\nname = \"t\"\nurl = \"{}/repo\"\nsuites = [\"noble-updates\", \"noble-security\"]\ncomponents = [\"main\"]\nmirror_dir = \"t\"\n{extra}\n",
+            srv.url
+        )
+    };
+    let m = base.path().join("mirror/t/dists");
+
+    let off = tempfile::tempdir().unwrap();
+    sync_ok(off.path(), &entry("release_upgrader = false")).await;
+    assert!(!off.path().join("mirror/t/dists/noble-updates").join(UPG).exists());
+
+    let r = sync_ok(base.path(), &entry("")).await;
+    assert!(r.has_log("release upgrader for noble updated (signature not checked: no keyring)"));
+    for f in ["noble.tar.gz", "noble.tar.gz.gpg", "ReleaseAnnouncement", "ReleaseAnnouncement.html"] {
+        assert_eq!(std::fs::read_to_string(m.join("noble-updates").join(UPG).join(f)).unwrap(), f);
+    }
+    assert!(!m.join("noble-security/main/dist-upgrader-all").exists());
+    // A second run (with cleanup) keeps them.
+    sync_ok(base.path(), &entry("")).await;
+    assert!(m.join("noble-updates").join(UPG).join("noble.tar.gz").is_file());
+}
+
+#[tokio::test]
+async fn unlisted_files_are_taken_by_name_for_meta_release() {
+    let (up, base) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(up.path().join("meta-release"), "Dist: noble\n").unwrap();
+    std::fs::write(up.path().join("meta-release-lts"), "Dist: jammy\n").unwrap();
+    let srv = serve(up.path().to_path_buf()).await;
+    let entry = format!(
+        "[[repo]]\nname = \"meta\"\nformat = \"files\"\nurl = \"{}/\"\nmirror_dir = \"changelogs.ubuntu.com\"\nunlisted = [\"meta-release\", \"meta-release-lts\"]\n",
+        srv.url
+    );
+    let m = base.path().join("mirror/changelogs.ubuntu.com");
+    sync_ok(base.path(), &entry).await;
+    assert_eq!(std::fs::read_to_string(m.join("meta-release")).unwrap(), "Dist: noble\n");
+    assert!(cheval::verify::run(&cfg_of(base.path(), &entry), &[], true).unwrap());
+
+    std::fs::write(up.path().join("meta-release-lts"), "Dist: jammy\n\nDist: noble\n").unwrap();
+    sync_ok(base.path(), &entry).await;
+    assert!(std::fs::read_to_string(m.join("meta-release-lts")).unwrap().contains("noble"));
+    assert!(m.join("meta-release").is_file());
+
+    // Gone or empty upstream: the run fails and the mirrored copies stay.
+    std::fs::write(up.path().join("meta-release"), "").unwrap();
+    let r = sync_with(base.path(), &entry, SyncOptions::default()).await.unwrap();
+    assert!(!r.summary.success());
+    assert_eq!(std::fs::read_to_string(m.join("meta-release")).unwrap(), "Dist: noble\n");
+
+    // Nothing vouches for such files, so a strict entry refuses them.
+    let strict = format!("{entry}verify = \"require\"\nkeyring = \"/nonexistent\"\n");
+    assert!(cfg_of(base.path(), &strict).validate().is_err());
+}

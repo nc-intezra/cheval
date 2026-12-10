@@ -1,5 +1,5 @@
 .\" cheval(1) - keep the version below in step with Cargo.toml (a test checks it).
-.TH CHEVAL 1 "2026-11-20" "cheval 0.9.0" "User Commands"
+.TH CHEVAL 1 "2026-12-10" "cheval 0.9.1" "User Commands"
 .\" File names and settings must not be hyphenated.
 .nh
 .SH NAME
@@ -413,6 +413,16 @@ but upstream no longer has.
 .BR languages ", " installer ", " pdiffs ", " source ", " extra_files
 Optional index and file selection.
 .TP
+.B release_upgrader
+Mirror the tool that
+.B do\-release\-upgrade
+downloads
+.RI ( dists/SUITE/main/dist\-upgrader\-all/current/ :
+the tool, its signature, the release announcements), which Release files do not list.
+Default: on for archives whose Release says
+.BR "Origin: Ubuntu" .
+With a keyring the tool must match its signature.
+.TP
 .BR mirror_dir ", " enabled ", " user_agent ", " check_valid_until ", " publish_partial
 Per-repository overrides.
 .TP
@@ -477,6 +487,16 @@ clear-signed), and the names to take
 and
 .B ?
 wildcards; a pattern matching nothing is an error).
+.TP
+.B unlisted
+.B files
+only: files taken by name on every run, without a checksum list (Ubuntu's
+.I meta\-release
+and
+.IR meta\-release\-lts ).
+Only the HTTPS connection vouches for them;
+.B verify = "require"
+refuses them.
 .PP
 Source packages are never fetched. Each repository of an entry is published on its own,
 .I repomd.xml

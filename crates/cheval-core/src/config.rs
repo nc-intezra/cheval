@@ -239,6 +239,10 @@ pub struct Repo {
     /// `files`: only these names (`*` and `?` wildcards). Default: everything listed.
     #[serde(default)]
     pub include: Vec<String>,
+    /// `files`: files fetched by name on every run, as they are, without a checksum list
+    /// (Ubuntu's `meta-release` files). Nothing vouches for them but the HTTPS connection.
+    #[serde(default)]
+    pub unlisted: Vec<String>,
     /// `crates`/`go`/`maven`: what to mirror, with everything it depends on.
     /// crates: `serde`, `tokio@1.40` (a version requirement); go: `golang.org/x/net@v0.30.0`,
     /// `example.com/m@latest`; maven: `group:artifact:version` (or with packaging and classifier).
@@ -261,6 +265,11 @@ pub struct Repo {
     /// Mirror debian-installer (udeb) indices and packages.
     #[serde(default)]
     pub installer: bool,
+    /// Ubuntu: also mirror the release upgrader that `do-release-upgrade` downloads
+    /// (`dists/<suite>/main/dist-upgrader-all/current/`: the tool, its signature and the
+    /// release announcements). Release files do not list these. Default: on for
+    /// repositories whose Release says `Origin: Ubuntu`.
+    pub release_upgrader: Option<bool>,
     /// Mirror Packages.diff/ pdiff directories.
     #[serde(default)]
     pub pdiffs: bool,
@@ -784,6 +793,7 @@ impl Config {
                         ("checksums", r.checksums.is_empty()),
                         ("signature", r.signature.is_none()),
                         ("include", r.include.is_empty()),
+                        ("unlisted", r.unlisted.is_empty()),
                         ("packages", r.packages.is_empty()),
                         ("lockfiles", r.lockfiles.is_empty()),
                         ("downloads", r.downloads.is_none()),
@@ -802,6 +812,8 @@ impl Config {
                         ("checksums", r.checksums.is_empty()),
                         ("signature", r.signature.is_none()),
                         ("include", r.include.is_empty()),
+                        ("unlisted", r.unlisted.is_empty()),
+                        ("release_upgrader", r.release_upgrader.is_none()),
                         ("extra_files", r.extra_files.is_empty()),
                     ];
                     if let Some((k, _)) = other.iter().find(|(_, unset)| !unset) {
@@ -857,19 +869,36 @@ impl Config {
                         bail!("repo {}: nothing to mirror", r.name);
                     }
                     if r.format == Format::Files {
-                        if r.checksums.is_empty() {
+                        if r.checksums.is_empty() && r.unlisted.is_empty() {
                             bail!(
-                                "repo {}: format = \"files\" needs `checksums` (the file listing the files and their hashes)",
+                                "repo {}: format = \"files\" needs `checksums` (the file listing the files and their hashes) \
+                                 or `unlisted` (files taken by name, unchecked)",
                                 r.name
                             );
                         }
-                        for c in r.checksums.iter().chain(r.signature.iter()) {
+                        if !r.unlisted.is_empty() && r.verify(g) == VerifyMode::Require {
+                            bail!(
+                                "repo {}: `unlisted` files cannot be verified; verify = \"require\" forbids them",
+                                r.name
+                            );
+                        }
+                        for c in r.checksums.iter().chain(r.signature.iter()).chain(r.unlisted.iter()) {
                             if c.contains('/') || c.is_empty() {
                                 bail!("repo {}: {c:?} must be a file name in the folder", r.name);
                             }
                         }
-                    } else if !r.checksums.is_empty() || r.signature.is_some() || !r.include.is_empty() {
-                        bail!("repo {}: `checksums`, `signature` and `include` are for format = \"files\"", r.name);
+                    } else if !r.checksums.is_empty()
+                        || r.signature.is_some()
+                        || !r.include.is_empty()
+                        || !r.unlisted.is_empty()
+                    {
+                        bail!(
+                            "repo {}: `checksums`, `signature`, `include` and `unlisted` are for format = \"files\"",
+                            r.name
+                        );
+                    }
+                    if r.release_upgrader.is_some() {
+                        bail!("repo {}: `release_upgrader` is for APT entries", r.name);
                     }
                     if !r.packages.is_empty() || !r.lockfiles.is_empty() || r.downloads.is_some() {
                         bail!(
@@ -1101,6 +1130,22 @@ mod tests {
             let e = parse(&format!("[[repo]]\nname = \"x\"\n{body}")).unwrap_err().to_string();
             assert!(e.contains(want), "{body}: {e}");
         }
+    }
+
+    /// examples/ubuntu-release-upgrades.toml is valid.
+    #[test]
+    fn release_upgrade_example_configuration() {
+        let text = include_str!("../../../examples/ubuntu-release-upgrades.toml")
+            .replace("[global]\nbase_path     = \"/srv/cheval\"\n", "")
+            .replace("verify     = \"require\"", "");
+        let cfg = parse(&text).unwrap();
+        assert_eq!(cfg.repos.len(), 2);
+        assert_eq!(cfg.repos[1].unlisted, ["meta-release", "meta-release-lts"]);
+        assert!(cfg.repos[1].root(&cfg.global).unwrap().ends_with("mirror/changelogs.ubuntu.com"));
+        assert!(parse("[[repo]]\nname = \"f\"\nformat = \"files\"\nurl = \"https://h/\"").is_err());
+        assert!(
+            parse("[[repo]]\nname = \"r\"\nformat = \"rpm\"\nurl = \"https://h/\"\nrelease_upgrader = true").is_err()
+        );
     }
 
     /// examples/registries.toml is valid and lays out as documented.

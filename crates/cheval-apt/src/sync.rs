@@ -59,6 +59,8 @@ struct SuiteWork {
     remove: Vec<PathBuf>,
     pool: Vec<PoolFile>,
     expected: Vec<PathBuf>,
+    /// Ubuntu: (dists directory, codename) when the release upgrader is to be mirrored.
+    upgrader: Option<(String, String)>,
 }
 
 enum IndexState {
@@ -451,6 +453,57 @@ async fn sync_repo_inner(ctx: &Arc<Ctx>, idx: usize, repo: &Repo, staging: &Path
         }
     }
 
+    // ---- Ubuntu release upgrader ----------------------------------------------------
+    for sw in &suites {
+        let Some((dist, code)) = &sw.upgrader else { continue };
+        let dir = format!("{dist}/{UPGRADER_DIR}");
+        // Whatever happens, what is mirrored stays until it is replaced.
+        for name in upgrader_names(code) {
+            let f = root.join(&dir).join(&name);
+            if f.is_file() {
+                out.expected.insert(f);
+            }
+        }
+        if !out.suites_ok.contains(&sw.suite) {
+            continue;
+        }
+        let stage = staging.join("upgrader").join(&sw.suite);
+        match fetch_upgrader(ctx, &rh, keyring.as_deref(), &dir, code, &stage).await {
+            Ok(None) => p.debug(Some(idx), format!("suite {}: no release upgrader upstream", sw.suite)),
+            Ok(Some((files, signer))) => {
+                let mut changed = 0;
+                for name in &files {
+                    let (src, dest) = (stage.join(name), root.join(&dir).join(name));
+                    if std::fs::read(&src).ok() != std::fs::read(&dest).ok() {
+                        if let Some(d) = dest.parent() {
+                            std::fs::create_dir_all(d)?;
+                        }
+                        link_or_copy_atomic(&src, &dest)?;
+                        changed += 1;
+                    }
+                    out.expected.insert(dest);
+                }
+                let trust = match signer {
+                    Some(fp) => format!("signed by {fp}"),
+                    None => "signature not checked: no keyring".to_string(),
+                };
+                if changed > 0 {
+                    p.info(Some(idx), format!("suite {}: release upgrader for {code} updated ({trust})", sw.suite));
+                } else {
+                    p.debug(Some(idx), format!("suite {}: release upgrader for {code} is current", sw.suite));
+                }
+            }
+            Err(e) => {
+                if ctx.cancel.is_cancelled() {
+                    bail!("cancelled");
+                }
+                let why = format!("release upgrader: {e:#}; mirrored copy kept");
+                p.error(Some(idx), format!("suite {}: {why}", sw.suite));
+                out.suites_failed.push((format!("{} (release upgrader)", sw.suite), why));
+            }
+        }
+    }
+
     // ---- extra files ------------------------------------------------------------
     for extra in &repo.extra_files {
         let dest = root.join(util::safe_rel_path(extra)?);
@@ -582,6 +635,88 @@ async fn fetch_optional(
     }
 }
 
+/// Where Ubuntu keeps the tool `do-release-upgrade` downloads, below a suite's directory.
+/// Release files do not list it.
+const UPGRADER_DIR: &str = "main/dist-upgrader-all/current";
+
+/// The files of a release upgrader directory: the tool and its signature first.
+fn upgrader_names(code: &str) -> Vec<String> {
+    let mut v = vec![format!("{code}.tar.gz"), format!("{code}.tar.gz.gpg")];
+    for a in ["ReleaseAnnouncement", "DevelReleaseAnnouncement", "EOLReleaseAnnouncement"] {
+        v.push(a.to_string());
+        v.push(format!("{a}.html"));
+    }
+    v
+}
+
+/// Fetch a suite's release upgrader into `stage`. `Ok(None)`: the suite has none.
+/// With a keyring the tool must carry a good signature (as the client will demand).
+async fn fetch_upgrader(
+    ctx: &Ctx,
+    rh: &RepoHttp,
+    keyring: Option<&Keyring>,
+    dir: &str,
+    code: &str,
+    stage: &Path,
+) -> Result<Option<(Vec<String>, Option<String>)>> {
+    let names = upgrader_names(code);
+    tokio::fs::create_dir_all(stage).await?;
+    let mut signer = None;
+    // The tool and its signature are replaced together upstream: try twice.
+    for attempt in 1..=2 {
+        let mut denied = None;
+        for n in &names[..2] {
+            let _ = tokio::fs::remove_file(stage.join(n)).await;
+        }
+        let tool = fetch_optional(ctx, rh, &format!("{dir}/{}", names[0]), &stage.join(&names[0]), &mut denied)
+            .await
+            .map_err(|e| anyhow!("{}: {e}", names[0]))?;
+        if tool.is_none() {
+            return Ok(None);
+        }
+        let sig = fetch_optional(ctx, rh, &format!("{dir}/{}", names[1]), &stage.join(&names[1]), &mut denied)
+            .await
+            .map_err(|e| anyhow!("{}: {e}", names[1]))?;
+        let checked = match (keyring, sig) {
+            (None, _) => Ok(None),
+            (Some(_), None) => Err(anyhow!("{} has no signature ({} is missing)", names[0], names[1])),
+            (Some(k), Some(_)) => k
+                .verify_detached(&std::fs::read(stage.join(&names[1]))?, &std::fs::read(stage.join(&names[0]))?)
+                .map(Some)
+                .with_context(|| format!("{} does not match its signature", names[0])),
+        };
+        match checked {
+            Ok(s) => {
+                signer = s;
+                break;
+            }
+            Err(e) if attempt == 2 => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    }
+    let mut got = Vec::new();
+    for (i, n) in names.iter().enumerate() {
+        let staged = stage.join(n);
+        if i < 2 {
+            if !staged.is_file() {
+                continue;
+            }
+        } else {
+            let _ = tokio::fs::remove_file(&staged).await;
+            let mut denied = None;
+            if fetch_optional(ctx, rh, &format!("{dir}/{n}"), &staged, &mut denied)
+                .await
+                .map_err(|e| anyhow!("{n}: {e}"))?
+                .is_none()
+            {
+                continue;
+            }
+        }
+        got.push(n.clone());
+    }
+    Ok(Some((got, signer)))
+}
+
 fn normalize(text: &str) -> String {
     text.lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n").trim_end().to_string()
 }
@@ -703,6 +838,14 @@ async fn prepare_suite(
         );
     };
     let release = Release::parse(&text)?;
+    let ubuntu = release.para.get("Origin").is_some_and(|o| o.trim().eq_ignore_ascii_case("Ubuntu"));
+    if !flat && repo.release_upgrader.unwrap_or(ubuntu) {
+        let code = release.para.get("Codename").map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+        let code = code.unwrap_or_else(|| suite.split('-').next().unwrap_or(suite).to_string());
+        if crate::util::safe_rel_path(&code).is_ok() && !code.contains('/') {
+            sw.upgrader = Some((dist.to_string_lossy().into_owned(), code));
+        }
+    }
     let now = Utc::now();
     if repo.check_valid_until(g)
         && let Some(v) = release.valid_until

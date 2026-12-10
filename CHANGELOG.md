@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.9.1
+
+Ubuntu release upgrades: the files `do-release-upgrade` needs beyond the packages.
+
+- The release upgrader (`dists/<suite>/main/dist-upgrader-all/current/`: the tool, its
+  signature, the release announcements) is mirrored for Ubuntu archives. Release files
+  do not list it, so earlier versions left it out. On by default when Release says
+  `Origin: Ubuntu`; `release_upgrader = true|false` overrides. With a keyring the tool
+  must match its signature, or the run fails and the mirrored copy stays
+- `format = "files"`: new `unlisted` key for files taken by name without a checksum
+  list, for `meta-release` and `meta-release-lts` from changelogs.ubuntu.com. Refetched
+  every run; refused with `verify = "require"`; an empty or missing file keeps the
+  mirrored copy
+- `examples/ubuntu-release-upgrades.toml` and `examples/apache-ubuntu-upgrades.conf`
+  (archive.ubuntu.com with security.ubuntu.com, and changelogs.ubuntu.com over HTTPS)
+
 ## v0.9.0
 
 Package registries, experimental: a chosen set of packages, with everything they depend

@@ -139,6 +139,12 @@ fn files_target(
                 .with_context(|| format!("{sig_name} does not verify"))?;
         }
     }
+    for name in &repo.unlisted {
+        match std::fs::metadata(t.dir.join(name)) {
+            Ok(m) if m.len() > 0 => c.meta_ok += 1,
+            _ => anyhow::bail!("not mirrored yet (no {name})"),
+        }
+    }
     for (name, l) in listed {
         if !repo.include.is_empty() && !repo.include.iter().any(|p| glob_match(p, &name)) {
             continue;

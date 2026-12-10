@@ -558,10 +558,15 @@ fn real_main(cli: Cli) -> Result<i32> {
                     }
                     if r.format == cheval::config::Format::Files {
                         println!(
-                            "      checksums [{}]{} include [{}]",
+                            "      checksums [{}]{} include [{}]{}",
                             r.checksums.join(" "),
                             r.signature.as_ref().map(|s| format!(" signature {s}")).unwrap_or_default(),
-                            if r.include.is_empty() { "everything listed".to_string() } else { r.include.join(" ") }
+                            if r.include.is_empty() { "everything listed".to_string() } else { r.include.join(" ") },
+                            if r.unlisted.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" unlisted (unchecked) [{}]", r.unlisted.join(" "))
+                            }
                         );
                     }
                     continue;

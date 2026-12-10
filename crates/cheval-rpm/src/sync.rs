@@ -639,6 +639,21 @@ async fn plan_files(
             }
         }
     }
+    // Files taken by name: nothing lists or signs them, so the connection is all there is.
+    if !repo.unlisted.is_empty() && rh.url_for(rel)?.scheme() != "https" {
+        p.warn(Some(idx), format!("{}: `unlisted` files over plain HTTP are not protected at all", target.label));
+    }
+    for name in &repo.unlisted {
+        let staged = stage.join(name);
+        let _ = tokio::fs::remove_file(&staged).await;
+        fetch_small(env, rh, url(name)?, &staged, None, None)
+            .await?
+            .with_context(|| format!("{name} not found at {}", target.url))?;
+        if std::fs::metadata(&staged)?.len() == 0 {
+            bail!("{name} is empty upstream; keeping the mirrored copy");
+        }
+        publish.push((staged, dir.join(name)));
+    }
     let expected = publish.iter().map(|(_, f)| f.clone()).collect();
     let unchanged = publish.iter().all(|(s, f)| same_content(s, f));
     Ok(Plan { target: target.clone(), publish, expected, wants, links, unchanged })

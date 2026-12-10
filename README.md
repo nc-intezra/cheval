@@ -52,7 +52,7 @@ and the roadmap).
 the [releases page](https://github.com/nc-intezra/cheval/releases) and install it:
 
 ```sh
-sudo apt install ./cheval_0.9.0_amd64.deb     # dpkg --print-architecture tells you which
+sudo apt install ./cheval_0.9.1_amd64.deb     # dpkg --print-architecture tells you which
 ```
 
 | Package | For |
@@ -76,7 +76,7 @@ against `SHA256SUMS`.
 ```sh
 cargo build --release
 install -m755 target/release/cheval /usr/local/bin/
-packaging/build-deb.sh target/release/cheval 0.9.0 . dist    # optional: your own .deb
+packaging/build-deb.sh target/release/cheval 0.9.1 . dist    # optional: your own .deb
 ```
 
 The `.deb` installs the manual page: `man cheval`. From a tarball or a source checkout,
@@ -258,6 +258,48 @@ or set `global.proxy`. Add your inspection CA with `global.ca_bundle`.
   those only within your licence.
 * For a pull-through cache rather than a full mirror, `apt-cacher-ng` or a repository
   manager (Nexus, Artifactory, Pulp, aptly) may fit better.
+
+## Ubuntu release upgrades (`do-release-upgrade`)
+
+A release upgrade needs more than the target release's packages, and Release files list
+none of it. Since 0.9.1 cheval mirrors the supporting files:
+
+- **The upgrade tool.** `do-release-upgrade` downloads
+  `dists/<target>-updates/main/dist-upgrader-all/current/<target>.tar.gz`, its `.gpg`
+  signature and the release announcements. For archives whose Release says
+  `Origin: Ubuntu`, cheval fetches that directory for every suite that has one
+  (`release_upgrader = false` switches it off; `true` forces it for other archives). With
+  a keyring, the tool must match its signature, as the client will demand; a tool that
+  does not fails the run and the mirrored copy stays.
+- **The meta-release files.** `https://changelogs.ubuntu.com/meta-release` and
+  `meta-release-lts` tell a system that a newer release exists and where its tool is.
+  Nothing lists or signs them, so a `files` entry takes them by name with `unlisted`:
+
+  ```toml
+  [[repo]]
+  name     = "ubuntu-meta-release"
+  format   = "files"
+  url      = "https://changelogs.ubuntu.com/"
+  unlisted = ["meta-release", "meta-release-lts"]
+  ```
+
+  `unlisted` files are refetched every run and rest on the HTTPS connection alone, so
+  `verify = "require"` refuses them. An empty or missing file fails the run and keeps
+  the mirrored copy.
+- **The target release.** Mirror its base suite and `-updates`, `-security` and
+  `-backports` with every component the clients use (the tool expects main, restricted,
+  universe and multiverse), and `i386` too if clients have it as a foreign architecture.
+
+On the serving side, clients ask `archive.ubuntu.com`, `security.ubuntu.com` (the
+`-security` suites; the same tree) and `changelogs.ubuntu.com` (over HTTPS).
+[`examples/ubuntu-release-upgrades.toml`](examples/ubuntu-release-upgrades.toml) and
+[`examples/apache-ubuntu-upgrades.conf`](examples/apache-ubuntu-upgrades.conf) show both
+halves for a network whose DNS points those names at the mirror. Without such DNS, set
+`URI` and `URI_LTS` in `/etc/update-manager/meta-release` on the clients and rewrite the
+host names inside the meta-release files.
+
+Not mirrored: the Snap Store. The upgrader warns when it cannot reach it and carries on
+if told to; packages that the new release ships only as snaps are then not replaced.
 
 ## RPM repositories and ISOs (experimental)
 

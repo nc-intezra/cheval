@@ -1,0 +1,41 @@
+# Ubuntu release upgrades (`do-release-upgrade`) from a cheval mirror (cheval 0.9.1).
+#
+# A release upgrade needs three things beyond the packages:
+#
+# 1. The meta-release files from changelogs.ubuntu.com, which tell a system that a newer
+#    release exists and where its upgrade tool is. LTS systems read meta-release-lts.
+# 2. The upgrade tool: dists/<target>-updates/main/dist-upgrader-all/current/<target>.tar.gz
+#    with its signature and the release announcements. Release files do not list these;
+#    cheval mirrors them on its own for Ubuntu archives (release_upgrader, default on).
+# 3. The target release itself: all four suites, and every component the clients use.
+#
+# Clients keep their stock settings when internal DNS points archive.ubuntu.com,
+# security.ubuntu.com and changelogs.ubuntu.com at the mirror server
+# (see apache-ubuntu-upgrades.conf). Otherwise set URI and URI_LTS in
+# /etc/update-manager/meta-release on each client, and rewrite the host names inside
+# the meta-release files.
+
+[global]
+base_path     = "/srv/cheval"
+architectures = ["amd64"]          # add "i386" if clients have it as a foreign architecture
+
+# The release the clients run now, and the one they upgrade to.
+[[repo]]
+name       = "ubuntu"
+url        = "http://archive.ubuntu.com/ubuntu/"
+suites     = [
+    "jammy", "jammy-updates", "jammy-security", "jammy-backports",
+    "noble", "noble-updates", "noble-security", "noble-backports",
+]
+components = ["main", "restricted", "universe", "multiverse"]
+keyring    = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"   # also checks the upgrade tool
+verify     = "require"
+# release_upgrader = false   # to leave the upgrade tool out
+
+# The meta-release files. Nothing signs or lists them, so they are taken by name over
+# HTTPS and stored under mirror/changelogs.ubuntu.com/.
+[[repo]]
+name     = "ubuntu-meta-release"
+format   = "files"
+url      = "https://changelogs.ubuntu.com/"
+unlisted = ["meta-release", "meta-release-lts"]
