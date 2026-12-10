@@ -231,16 +231,11 @@ pub async fn run(args: ProbeArgs) -> Result<bool> {
             let rel = if d.is_empty() { path.clone() } else { format!("{d}/{path}") };
             match get(&rh, &rel, 64 << 20).await {
                 Ok(b) => {
-                    let tmp = std::env::temp_dir().join(format!(
-                        "cheval-probe-{}{}",
-                        std::process::id(),
-                        split_compression(path).1
-                    ));
-                    std::fs::write(&tmp, &b.data)?;
-                    let first = crate::util::open_decoded(&tmp).ok().and_then(|rd| {
+                    let tmp = scratch(&b.data, split_compression(path).1)?;
+                    let first = crate::util::open_decoded(tmp.path()).ok().and_then(|rd| {
                         crate::deb822::Paragraphs::new(rd).flatten().find_map(|p| p.get("Filename").map(str::to_string))
                     });
-                    let _ = std::fs::remove_file(&tmp);
+                    drop(tmp);
                     if let Some(file) = first {
                         match rh.get(&rh.url_for(&file)?, 0).await {
                             Ok(resp) => {
@@ -329,12 +324,11 @@ async fn probe_rpm(rh: &RepoHttp) -> Result<Option<bool>> {
     if let Some(p) = md.primary() {
         match get(rh, &p.href, 1 << 30).await {
             Ok(b) => {
-                let dir = tempfile_dir()?;
-                let name = p.href.rsplit('/').next().unwrap_or("primary.xml");
-                let path = dir.join(name);
-                std::fs::write(&path, &b.data)?;
+                // Only the compression suffix of the upstream's name is kept: the rest of the
+                // name is the upstream's to choose and has no business in a local path.
+                let tmp = scratch(&b.data, split_compression(&p.href).1)?;
                 let (mut n, mut src, mut bytes) = (0u64, 0u64, 0u64);
-                let res = crate::util::open_decoded(&path).and_then(|r| {
+                let res = crate::util::open_decoded(tmp.path()).and_then(|r| {
                     cheval_rpm::meta::read_primary(r, |pkg| {
                         if pkg.is_source() {
                             src += 1;
@@ -345,7 +339,7 @@ async fn probe_rpm(rh: &RepoHttp) -> Result<Option<bool>> {
                         Ok(())
                     })
                 });
-                let _ = std::fs::remove_dir_all(&dir);
+                drop(tmp);
                 match res {
                     Ok(_) => println!(
                         "  packages: {n} ({}), plus {src} source package(s) cheval skips; metadata {}",
@@ -379,10 +373,16 @@ async fn probe_rpm(rh: &RepoHttp) -> Result<Option<bool>> {
     Ok(Some(ok))
 }
 
-fn tempfile_dir() -> Result<std::path::PathBuf> {
-    let d = std::env::temp_dir().join(format!("cheval-probe-{}", std::process::id()));
-    std::fs::create_dir_all(&d)?;
-    Ok(d)
+/// A downloaded index in a temporary file of its own, to decompress and read. The name is
+/// random and the file is created exclusively with mode 0600 (and removed when dropped): a
+/// predictable name in a shared /tmp can be planted beforehand as a symlink, sending the
+/// write wherever its owner likes, or pre-created to read or replace what is written.
+fn scratch(data: &[u8], suffix: &str) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut f = tempfile::Builder::new().prefix("cheval-probe-").suffix(suffix).tempfile()?;
+    f.write_all(data)?;
+    f.flush()?;
+    Ok(f)
 }
 
 /// A folder of files with a checksum list (installer ISOs): list them and suggest an entry.

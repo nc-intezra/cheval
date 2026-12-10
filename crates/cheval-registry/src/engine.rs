@@ -105,11 +105,26 @@ impl<'a> Ctx<'a> {
         (self.env.g.threads * 2).max(4)
     }
 
+    /// The URL of a file of this registry, from its path relative to the entry's URL.
+    ///
+    /// Names in registry metadata (a dependency's group, a required module) end up in these
+    /// paths, and `Url::join` treats `http://host/x` or `//host/x` as a URL of its own: so
+    /// the result must lie below the entry's URL, whatever the name was.
+    pub fn url(&self, rel: &str) -> Result<Url> {
+        self.rh.url_below(rel)
+    }
+
     /// Where a URL is stored: below the entry's root when it is under the entry's URL
-    /// (so `mirror_dir` applies), else under its own host directory.
+    /// (so `mirror_dir` applies), else under its own host directory. Only the locations the
+    /// configuration names (the entry's URL, a crates `downloads`) have a place in the mirror.
     pub fn local(&self, url: &Url) -> Result<PathBuf> {
+        if !self.rh.allowed(url) {
+            bail!("{url} is outside this entry's URL ({}); nothing from there is stored", self.base);
+        }
         let (b, u) = (self.base.as_str(), url.as_str());
-        if let Some(rel) = u.strip_prefix(b) {
+        if crate::http::url_within(url, &self.base)
+            && let Some(rel) = u.strip_prefix(b)
+        {
             let rel = rel.split(['?', '#']).next().unwrap_or("");
             let dec = percent_encoding::percent_decode_str(rel).decode_utf8_lossy().into_owned();
             return Ok(self.root.join(crate::util::safe_rel_path(&dec)?));

@@ -4,7 +4,7 @@
 //! re-exports every module under its long-standing `cheval::…` path. `daemon` and `ingest`
 //! live here because they tie the pieces together (sync + status, bundles + verify).
 pub use cheval_apt::{clean, deb822, import, plan, probe, release, sync, verify};
-pub use cheval_bundle::{bundle, snapshot};
+pub use cheval_bundle::{bundle, sign, snapshot};
 pub use cheval_core::{config, http, lock, logo, meter, progress, schedule, sig, summary, util};
 pub use cheval_registry::{cargo, go, maven};
 pub use cheval_status::{api, listen, sink, status};

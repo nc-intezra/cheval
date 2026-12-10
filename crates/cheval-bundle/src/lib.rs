@@ -5,4 +5,5 @@
 pub use cheval_core::{config, lock, meter, util};
 
 pub mod bundle;
+pub mod sign;
 pub mod snapshot;

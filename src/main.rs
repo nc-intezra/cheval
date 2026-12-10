@@ -161,6 +161,16 @@ enum Cmd {
         /// Seconds between looks at the drop folder
         #[arg(long, value_name = "DURATION", default_value = "30s", value_parser = parse_duration)]
         interval: std::time::Duration,
+        /// Public key (or directory of *.pub files) whose bundles are applied (repeatable);
+        /// adds to `trusted_keys` in [bundle]
+        #[arg(long, value_name = "PATH")]
+        trusted_key: Vec<PathBuf>,
+        /// Also apply bundles that carry no signature (senders older than cheval 0.9)
+        #[arg(long)]
+        allow_unsigned: bool,
+        /// Accept this chain id from now on (repeatable): for a sender that started a new chain
+        #[arg(long, value_name = "CHAIN")]
+        accept_chain: Vec<String>,
     },
     /// Receive the status stream on the far side of a data diode
     Status {
@@ -228,6 +238,9 @@ enum BundleCmd {
         /// bundle arrived complete)
         #[arg(long)]
         no_checksum_file: bool,
+        /// Sign the bundle with this secret key, writing OUT.sig [default: signing_key in [bundle]]
+        #[arg(long, value_name = "FILE")]
+        sign_key: Option<PathBuf>,
         /// No progress bar (on a terminal) or progress lines (in a log) on stderr
         #[arg(long)]
         no_progress: bool,
@@ -244,6 +257,22 @@ enum BundleCmd {
         /// No progress bar (on a terminal) or progress lines (in a log) on stderr
         #[arg(long)]
         no_progress: bool,
+        /// Public key (or directory of *.pub files) whose bundles are applied (repeatable);
+        /// adds to `trusted_keys` in [bundle]
+        #[arg(long, value_name = "PATH")]
+        trusted_key: Vec<PathBuf>,
+        /// Apply the bundle even without a signature (senders older than cheval 0.9)
+        #[arg(long)]
+        allow_unsigned: bool,
+    },
+    /// Make a key pair for signing bundles: KEY (secret, stays on the sending side) and
+    /// KEY.pub (for the receiving side's trusted_keys)
+    Keygen {
+        /// Where to write the secret key, e.g. /etc/cheval/bundle-signing.key
+        key: PathBuf,
+        /// A note stored in the public key file (site, purpose)
+        #[arg(long, default_value = "")]
+        comment: String,
     },
 }
 
@@ -309,6 +338,18 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Whose bundles this side applies: `[bundle]` of the configuration (when one is read) plus
+/// the command line.
+fn bundle_trust(
+    cfg: Option<&cheval::config::Config>,
+    extra: &[PathBuf],
+    allow_unsigned: bool,
+) -> Result<cheval::sign::Trust> {
+    let mut paths: Vec<PathBuf> = cfg.map(|c| c.bundle.trusted_keys.clone()).unwrap_or_default();
+    paths.extend(extra.iter().cloned());
+    cheval::sign::Trust::load(&paths, allow_unsigned || cfg.is_some_and(|c| c.bundle.allow_unsigned))
+}
+
 fn real_main(cli: Cli) -> Result<i32> {
     match cli.cmd {
         Cmd::Example => {
@@ -329,6 +370,9 @@ fn real_main(cli: Cli) -> Result<i32> {
             keep_deleted,
             once,
             interval,
+            trusted_key,
+            allow_unsigned,
+            accept_chain,
         } => {
             // With --to and no --config, no configuration is read: one found by chance (in
             // /etc/cheval, say) could describe a different mirror.
@@ -359,7 +403,10 @@ fn real_main(cli: Cli) -> Result<i32> {
             } else {
                 ingest::VerifyAfter::Off
             });
+            let trust = bundle_trust(cfg.as_ref(), &trusted_key, allow_unsigned)?;
             let opts = ingest::IngestOptions {
+                trust,
+                accept_chains: accept_chain,
                 done: done.unwrap_or_else(|| drop.join("done")),
                 failed: failed.unwrap_or_else(|| drop.join("failed")),
                 drop,
@@ -679,6 +726,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                     compress,
                     no_hard_links,
                     no_checksum_file,
+                    sign_key,
                     no_progress,
                 } => {
                     let cfg = load_config(&cli.config)?;
@@ -688,24 +736,48 @@ fn real_main(cli: Cli) -> Result<i32> {
                         hard_links: !no_hard_links,
                         compress,
                         checksum_file: !no_checksum_file,
+                        signing_key: sign_key,
                         progress: cheval::meter::Progress::from_flag(no_progress),
                     };
                     bundle::create_with(&cfg, &only, &out, &opts)?;
                 }
-                BundleCmd::Apply { bundle: file, to, keep_deleted, no_progress } => {
+                BundleCmd::Apply { bundle: file, to, keep_deleted, no_progress, trusted_key, allow_unsigned } => {
+                    // With --to and no --config, no configuration is read (as for `ingest`):
+                    // one found by chance could describe a different mirror and other keys.
+                    let cfg = if cli.config.is_some() || to.is_none() { Some(load_config(&cli.config)?) } else { None };
+                    let trust = bundle_trust(cfg.as_ref(), &trusted_key, allow_unsigned)?;
                     // The run lock is held for the whole apply (it used to be released before
                     // the apply started, so a sync could run at the same time).
-                    let (dest, _lock) = match to {
-                        Some(d) => (d, None),
-                        None => {
-                            let cfg = load_config(&cli.config)?;
+                    let (dest, _lock) = match (to, &cfg) {
+                        (Some(d), _) => (d, None),
+                        (None, Some(cfg)) => {
                             let lock = sync::lock(&cfg.global)?;
                             (cfg.global.mirror_path(), Some(lock))
                         }
+                        (None, None) => unreachable!(),
                     };
                     let progress =
                         if no_progress { cheval::meter::Progress::Off } else { cheval::meter::Progress::Auto };
-                    bundle::apply_with(&file, &dest, keep_deleted, progress)?;
+                    bundle::apply_with(&file, &dest, keep_deleted, progress, &trust)?;
+                }
+                BundleCmd::Keygen { key, comment } => {
+                    let sk = cheval::sign::SecretKey::generate()?;
+                    let pub_path = sk.save(&key, &comment)?;
+                    let id = sk.public("").id;
+                    println!("bundle signing key {id}");
+                    println!("  secret key: {}  (mode 0600; keep it on the sending side)", key.display());
+                    println!("  public key: {}", pub_path.display());
+                    println!();
+                    println!(
+                        "sending side, in the configuration:\n  [bundle]\n  signing_key = {:?}",
+                        key.display().to_string()
+                    );
+                    println!(
+                        "receiving side: carry {} over by a path you trust (not the one bundles take), then\n  \
+                         [bundle]\n  trusted_keys = [\"/etc/cheval/bundle-keys\"]   # a directory of *.pub files, or the file",
+                        pub_path.display()
+                    );
+                    println!("check that the receiving side reports the same key id ({id}) when it starts.");
                 }
             }
             Ok(0)

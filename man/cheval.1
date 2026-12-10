@@ -194,8 +194,39 @@ Record of what the destination has (default
 Use one per destination site.
 .RE
 .TP
-.B bundle apply \fIIN.tar\fR [\fB\-\-to\fR \fIDIR\fR] [\fB\-\-keep\-deleted\fR] [\fB\-\-no\-progress\fR]
+.B bundle keygen \fIKEY\fR [\fB\-\-comment\fR \fITEXT\fR]
+Make an Ed25519 key pair for signing bundles:
+.I KEY
+(secret, mode 0600, for
+.B signing_key
+on the sending side) and
+.I KEY.pub
+(for
+.B trusted_keys
+on the receiving side).
+An existing key is never overwritten.
+With a signing key,
+.B bundle create
+(or its
+.BI \-\-sign\-key " FILE"
+option) writes
+.I OUT.sig
+beside the bundle: a signature over the SHA\-256 of the whole file.
+.TP
+.B bundle apply \fIIN.tar\fR [\fB\-\-to\fR \fIDIR\fR] [\fB\-\-trusted\-key\fR \fIPATH\fR]... [\fB\-\-allow\-unsigned\fR] [\fB\-\-keep\-deleted\fR] [\fB\-\-no\-progress\fR]
 Unpack a bundle into the mirror directory of the offline side.
+The bundle is applied only when its
+.I IN.tar.sig
+verifies with a trusted key
+.RB ( trusted_keys
+in the configuration, or
+.BR \-\-trusted\-key :
+a public key file or a directory of
+.I *.pub
+files); it is read once to check that before anything is written.
+.B \-\-allow\-unsigned
+also applies a bundle without a signature (senders older than 0.9.0); a signature that
+is present and wrong is refused all the same.
 Packages are written first and Release files last; apply bundles in the order they were
 made.
 A per-repository bundle cannot write or delete outside its repository's directory,
@@ -206,6 +237,19 @@ Bundles with hard links or compression need cheval 0.6.2 or later on the applyin
 Receiving end of a data diode: watch the folder
 .I DROP
 and apply bundles as they arrive.
+A bundle is taken only when its
+.I NAME.sig
+verifies with a trusted key (as for
+.BR "bundle apply" );
+one whose signature has not arrived waits for it up to
+.BR \-\-gap\-wait ,
+then goes to
+.IR DROP/failed .
+The first chain of bundles to arrive is the one this side follows: a bundle of another
+chain is refused, even when correctly signed, unless that chain is listed in
+.B chains
+or given to
+.BR \-\-accept\-chain .
 A bundle is taken once its SHA\-256 matches the
 .I NAME.sha256
 file
@@ -247,6 +291,20 @@ Durations take s, m, h or d.
 .TP
 .B \-\-require\-checksum
 Take only bundles that have a checksum file.
+.TP
+.BI \-\-trusted\-key " PATH"
+Public key file, or directory of
+.I *.pub
+files, whose bundles are applied (repeatable; adds to
+.BR trusted_keys ).
+.TP
+.B \-\-allow\-unsigned
+Also apply bundles that carry no signature.
+Anything that reaches the drop folder is then applied.
+.TP
+.BI \-\-accept\-chain " ID"
+Accept this chain from now on (repeatable; remembered in the record): for a sender that
+started a new chain with a new manifest.
 .TP
 .BI \-\-gap\-wait " D"
 How long to wait for a missing earlier bundle (default 1h).
@@ -357,6 +415,12 @@ Optional index and file selection.
 .TP
 .BR mirror_dir ", " enabled ", " user_agent ", " check_valid_until ", " publish_partial
 Per-repository overrides.
+.TP
+.B allow_private_redirects
+Follow redirects from the repository's host to this machine or a private network
+(default false).
+Requests only ever start at the repository's own URL; a redirect may leave its host, but
+not for a loopback, private or link-local address unless this is set.
 .TP
 .B [repo.auth]
 .BR username ,
@@ -497,6 +561,32 @@ deleted. See
 .I /usr/share/doc/cheval/examples/registries.toml
 and
 .IR apache-registries.conf .
+.SS [bundle]
+.TP
+.B signing_key
+Sending side: the secret key
+.B bundle create
+signs with (from
+.BR "bundle keygen" ).
+It must be readable by its owner only.
+.TP
+.B trusted_keys
+Receiving side: public key files, or directories of
+.I *.pub
+files, whose bundles
+.B bundle apply
+and
+.B ingest
+accept.
+.TP
+.B allow_unsigned
+Receiving side: also apply bundles without a signature (default false).
+.TP
+.B chains
+Receiving side
+.RB ( ingest ):
+the chain ids accepted.
+Empty: the first chain to arrive, and no other.
 .SS [daemon]
 .TP
 .B schedule

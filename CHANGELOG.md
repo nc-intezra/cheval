@@ -28,6 +28,33 @@ points those names at the mirror. APT and RPM behaviour is unchanged.
   the new formats
 - `examples/registries.toml`, and `examples/apache-registries.conf` with HTTPS virtual
   hosts for index.crates.io, static.crates.io, proxy.golang.org and repo.maven.apache.org
+- **Security: bundles are signed, and only trusted ones are applied** (assessment CHV-01).
+  A bundle rewrites the mirror it is applied to, and until now anything shaped like one
+  was applied; its `.sha256` proves a complete transfer, not an origin.
+  `cheval bundle keygen KEY` makes an Ed25519 key pair; with `signing_key` in the new
+  `[bundle]` section (or `--sign-key`), `bundle create` writes `NAME.sig`, a signature
+  over the SHA-256 of the whole file. `bundle apply` and `ingest` apply a bundle only when
+  it verifies with a key in `trusted_keys` (`--trusted-key`), checked before anything is
+  written; the bytes applied must be the bytes checked. `ingest` follows the first chain
+  to arrive and refuses bundles of any other, signed or not, unless listed in `chains` or
+  given to `--accept-chain`; chain ids are validated; the record notes the signing key.
+  **Breaking:** unsigned bundles are refused unless the receiving side sets
+  `allow_unsigned = true` (`--allow-unsigned`). `bundle::apply` takes a `Trust`
+- **Security: requests stay with the repository** (assessment CHV-02). A name in registry
+  metadata (a Maven groupId such as `//host/x`, a Go module path, a crate name) could be
+  read as a URL of its own and send requests from the mirror host to any other host, with
+  the answer published under `mirror/<that host>/`; the raw-path retry for APT pool paths
+  containing `%` had the same flaw. Requests now start only below an entry's URL (and a
+  crates `downloads` location or an RPM `metalink`), names are checked before they become
+  paths, and nothing from another host is stored. Redirects may still lead to another host
+  (CDNs), but not to this machine or a private or link-local address, by literal or by
+  what the name resolves to; `allow_private_redirects = true` on an entry permits it
+- **Security, smaller items from the same assessment.** `probe` writes the indices it
+  inspects to private temporary files with random names (they were predictable
+  `/tmp/cheval-probe-<pid>` paths, which another local user could plant as symlinks;
+  CHV-09). The Apache and nginx examples for APT mirrors no longer serve downloads
+  still in progress (`*.cheval-part`), and say when HTTPS is needed (CHV-16). `url` is
+  updated to 2.5.9 (RUSTSEC-2026-0592; the affected function was not used)
 - New crate `cheval-registry`. Checked against the real clients: `cargo fetch --locked`
   and `cargo generate-lockfile` against a mirror of crates.io, and `go get`/`go run`
   against a mirrored proxy, with the hashes Go records matching cheval's

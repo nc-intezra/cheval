@@ -17,8 +17,10 @@ anyhow = "1.0.104"
 bzip2 = "0.6.1"
 chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive"] }
+ed25519-dalek = "2.2.0"
 flate2 = "1.1.11"
 futures-util = "0.3.34"
+getrandom = "0.3.4"
 hex = "0.4.3"
 libc = "0.2"
 liblzma = { version = "0.4.9", features = ["static"] }
@@ -39,7 +41,7 @@ tar = "0.4.46"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "signal", "net"] }
 tokio-util = "0.7.20"
 toml = "1.2.1"
-url = "2.5.8"
+url = "2.5.9"
 walkdir = "2.5.0"
 zstd = { version = "0.14.4", features = ["zstdmt"] }
 tempfile = "3.27.0"

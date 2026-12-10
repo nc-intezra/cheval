@@ -47,10 +47,13 @@ jobs:
           if [ "${{ matrix.deb_arch }}" = amd64 ]; then
             sudo dpkg -i "$deb" && cheval --version && man -w cheval && sudo dpkg -r cheval
           fi
+      - name: Artifact name (a branch name may hold a slash; an artifact name may not)
+        id: art
+        run: echo "ref=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_OUTPUT"
       - name: Keep the build as an artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cheval-${{ github.ref_name }}-${{ matrix.deb_arch }}
+          name: cheval-${{ steps.art.outputs.ref }}-${{ matrix.deb_arch }}
           path: |
             dist/*.deb
             target/${{ matrix.target }}/release/cheval

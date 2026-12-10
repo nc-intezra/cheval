@@ -52,6 +52,12 @@ impl Dep {
     }
 }
 
+/// A crate name as crates.io allows it: letters, digits, `-` and `_`. Names come from index
+/// lines and dependency lists, which crate authors write.
+pub fn name_ok(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// Index path of a crate, relative to the index root.
 pub fn index_rel(name: &str) -> String {
     let n = name.to_ascii_lowercase();
@@ -106,7 +112,7 @@ fn parse_package(s: &str) -> Result<(String, VersionReq, bool)> {
         Some((n, r)) => (n.trim(), r.trim()),
         None => (s.trim(), "*"),
     };
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if !name_ok(name) {
         bail!("crates: bad package {s:?} (expected name or name@version-requirement)");
     }
     let exact = req.starts_with('=');
@@ -172,6 +178,10 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
         let text = std::fs::read_to_string(l).with_context(|| format!("{}", l.display()))?;
         pinned.extend(read_lock(&text).with_context(|| format!("{}", l.display()))?);
     }
+    if let Some(bad) = pinned.iter().find(|p| !name_ok(&p.0)) {
+        bail!("crates: {:?} in a lock file is not a crate name", bad.0);
+    }
+    let downloads_root = Url::parse(&downloads).with_context(|| format!("downloads {downloads}"))?;
 
     // Index files, fetched as names come up.
     let mut files: HashMap<String, Option<Vec<(String, IndexLine)>>> = HashMap::new();
@@ -197,13 +207,10 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
             v
         };
         if !fetch.is_empty() {
-            let got = par(fetch, ctx.parallel(), |n| {
-                let index = index.clone();
-                async move {
-                    let url = index.join(&index_rel(&n))?;
-                    let r = ctx.fetch(&url).await?;
-                    Ok::<_, anyhow::Error>((n, r.map(|(_, d)| parse_index(&d).0)))
-                }
+            let got = par(fetch, ctx.parallel(), |n| async move {
+                let url = ctx.url(&index_rel(&n))?;
+                let r = ctx.fetch(&url).await?;
+                Ok::<_, anyhow::Error>((n, r.map(|(_, d)| parse_index(&d).0)))
             })
             .await;
             for r in got {
@@ -258,6 +265,15 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
                     ));
                     continue;
                 };
+                if !name_ok(d.crate_name()) {
+                    ctx.warn(format!(
+                        "crate {} {}: dependency {:?} is not a crate name (skipped)",
+                        line.name,
+                        line.vers,
+                        d.crate_name()
+                    ));
+                    continue;
+                }
                 want_names.push(d.crate_name().to_string());
                 queue.push((d.crate_name().to_string(), r, false, false));
             }
@@ -289,14 +305,26 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
         let sel = selected.get(name);
         let mut keep: Vec<&str> = Vec::new();
         for (raw, l) in lines {
-            let url = download_url(&dl, &l.name, &l.vers, &l.cksum)?;
-            let dest = ctx.local(&url)?;
-            let chosen = sel.is_some_and(|s| s.contains(&l.vers));
-            if !chosen && !dest.is_file() {
+            // Everything in a line goes into the download URL: take only what a crate name,
+            // a version and a checksum can be, and only lines for this file's crate.
+            if !l.name.eq_ignore_ascii_case(name) || Version::parse(&l.vers).is_err() {
+                ctx.warn(format!(
+                    "index file {name}: line for {:?} {:?} does not belong there (skipped)",
+                    l.name, l.vers
+                ));
                 continue;
             }
             if l.cksum.len() != 64 || !l.cksum.chars().all(|c| c.is_ascii_hexdigit()) {
                 ctx.warn(format!("crate {} {}: bad cksum in the index (skipped)", l.name, l.vers));
+                continue;
+            }
+            let url = download_url(&dl, &l.name, &l.vers, &l.cksum)?;
+            if !crate::http::url_within(&url, &downloads_root) {
+                bail!("crate {} {}: download URL {url} is outside `downloads` ({downloads})", l.name, l.vers);
+            }
+            let dest = ctx.local(&url)?;
+            let chosen = sel.is_some_and(|s| s.contains(&l.vers));
+            if !chosen && !dest.is_file() {
                 continue;
             }
             keep.push(raw);
@@ -318,7 +346,7 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
         text.push('\n');
         let rel = index_rel(name);
         let staged = ctx.stage_bytes(name, text.as_bytes())?;
-        plan.publish(staged, ctx.local(&index.join(&rel)?)?);
+        plan.publish(staged, ctx.local(&ctx.url(&rel)?)?);
     }
     plan.publish(cfg_staged, ctx.local(&cfg_url)?);
     plan.summary = format!(
@@ -331,6 +359,16 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crate_names() {
+        for ok in ["a", "serde", "tokio-util", "rand_core", "A1"] {
+            assert!(name_ok(ok), "{ok}");
+        }
+        for bad in ["", "a/b", "..", "http://h/x", "a.b", "a b", "a?b", "a:b", &"x".repeat(65)] {
+            assert!(!name_ok(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn index_paths() {

@@ -7,6 +7,10 @@
 //! * **Arrival.** A bundle with a checksum file (`NAME.sha256`, written by `bundle create`)
 //!   is taken when the file is complete and its SHA-256 matches. One without is taken after
 //!   its size and modification time have not changed for `settle`.
+//! * **Origin.** A bundle is taken only when its signature file (`NAME.sig`) verifies with a
+//!   trusted key; one whose signature never arrives goes to `failed/` after `gap_wait`.
+//!   (`allow_unsigned` turns this off.) Its chain must be the one this side knows: the first
+//!   chain to arrive, or one listed in `[bundle] chains` / given to `--accept-chain`.
 //! * **Integrity.** Every bundle is read once end to end before anything is written: paths,
 //!   scope, links, truncation. A damaged bundle goes to `failed/` and changes nothing.
 //! * **Order.** Bundles carry their manifest's chain id and a sequence number. The next
@@ -19,6 +23,7 @@
 //! applied, and is applied again from the start next time.
 use crate::bundle::{self, BundleInfo};
 use crate::config::Config;
+use crate::sign::{self, Trust};
 use crate::util::human_bytes;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -59,6 +64,10 @@ pub struct IngestOptions {
     pub verify: VerifyAfter,
     pub once: bool,
     pub interval: Duration,
+    /// Whose bundles are applied.
+    pub trust: Trust,
+    /// Chain ids accepted in addition to those already known here (remembered).
+    pub accept_chains: Vec<String>,
 }
 
 /// The record kept in `<state>/ingest.json`.
@@ -66,6 +75,9 @@ pub struct IngestOptions {
 pub struct Record {
     #[serde(default)]
     pub chains: BTreeMap<String, Chain>,
+    /// Chain ids this side was told to accept (`--accept-chain`), applied yet or not.
+    #[serde(default)]
+    pub accepted_chains: BTreeSet<String>,
     /// Bundles waiting for an earlier one: file name -> when that started (RFC 3339).
     #[serde(default)]
     pub held: BTreeMap<String, String>,
@@ -95,6 +107,9 @@ pub struct Chain {
     pub last_bundle: String,
     #[serde(default)]
     pub at: String,
+    /// The key that signed the last bundle applied (none: applied unsigned).
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -115,6 +130,9 @@ pub struct Event {
     pub files: u64,
     pub bytes: u64,
     pub at: String,
+    /// The key the bundle was signed with, when that was checked.
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -159,7 +177,7 @@ fn save_record(path: &Path, r: &mut Record) -> Result<()> {
 fn ignored(name: &str) -> bool {
     name.starts_with('.')
         || name.ends_with('~')
-        || [".sha256", ".partial", ".part", ".tmp", ".filepart", ".crdownload", ".reason"]
+        || [".sha256", ".sig", ".partial", ".part", ".tmp", ".filepart", ".crdownload", ".reason"]
             .iter()
             .any(|s| name.ends_with(s))
 }
@@ -227,6 +245,10 @@ struct Ready {
     name: String,
     size: u64,
     info: BundleInfo,
+    /// SHA-256 of the file as it was checked.
+    digest: String,
+    /// Id of the trusted key that signed it (none: unsigned, and that is allowed here).
+    key: Option<String>,
 }
 
 pub struct Ingest {
@@ -239,7 +261,7 @@ pub struct Ingest {
     /// why): not re-read.
     bad_hash: HashMap<PathBuf, (Seen, String)>,
     /// Bundles already checked with this exact size and time.
-    checked: HashMap<PathBuf, (Seen, BundleInfo)>,
+    checked: HashMap<PathBuf, (Seen, BundleInfo, String)>,
     _lock: std::fs::File,
 }
 
@@ -252,6 +274,9 @@ impl Ingest {
             bail!(
                 "verifying after apply needs the configuration with the [[repo]] entries; give --config or --verify off"
             );
+        }
+        if let Some(bad) = opts.accept_chains.iter().find(|c| !bundle::chain_id_ok(c)) {
+            bail!("--accept-chain {bad:?}: not a chain id (see the `chain` a bundle reports when it is made)");
         }
         std::fs::create_dir_all(&opts.state).with_context(|| format!("creating {}", opts.state.display()))?;
         std::fs::create_dir_all(&opts.dest).with_context(|| format!("creating {}", opts.dest.display()))?;
@@ -281,6 +306,19 @@ impl Ingest {
             self.opts.gap_wait.as_secs(),
             self.opts.settle.as_secs()
         );
+        let t = &self.opts.trust;
+        if t.keys.is_empty() && !t.allow_unsigned {
+            eprintln!(
+                "warning: no trusted bundle keys are configured, so every bundle will be refused. Give the \
+                 sender's public key with --trusted-key or `trusted_keys` in [bundle]"
+            );
+        } else if t.allow_unsigned {
+            eprintln!("warning: unsigned bundles are allowed: anything that reaches the drop folder is applied");
+        }
+        if !t.keys.is_empty() {
+            let ids: Vec<&str> = t.keys.iter().map(|k| k.id.as_str()).collect();
+            println!("trusted bundle keys: {}", ids.join(", "));
+        }
         if self.opts.once {
             // Two looks a moment apart, so a file still being written is not taken.
             self.observe()?;
@@ -338,11 +376,34 @@ impl Ingest {
             // runs, so there the modification time has to vouch for the time before this run.
             let mtime_age = s.mtime.elapsed().unwrap_or_default();
             let settled = unchanged_for >= self.opts.settle || (self.opts.once && mtime_age >= self.opts.settle);
-            if sum.is_none() && (self.opts.require_checksum || !settled) {
+            let sig = match sign::read_signature(&sign::sig_path(&path)) {
+                Ok(sig) => sig,
+                Err(e) => {
+                    self.fail(&mut rec, &mut pass, &path, &name, None, &format!("{e:#}"))?;
+                    continue;
+                }
+            };
+            // A complete checksum or signature file says the sender finished the bundle.
+            let announced = sum.is_some() || sig.is_some();
+            if (sum.is_none() && self.opts.require_checksum) || (!announced && !settled) {
                 pass.waiting.push(format!(
                     "{name}: {}",
                     if self.opts.require_checksum { "no checksum file yet" } else { "still arriving or settling" }
                 ));
+                continue;
+            }
+            if sig.is_none() && !self.opts.trust.allow_unsigned {
+                // The signature may come through the diode after the bundle: give it time.
+                let waited = if self.opts.once { mtime_age } else { unchanged_for };
+                if waited < self.opts.gap_wait {
+                    pass.waiting.push(format!("{name}: no signature file ({name}.sig) yet"));
+                } else {
+                    let why = format!(
+                        "no signature file ({name}.sig) arrived within {}s; unsigned bundles are not applied",
+                        self.opts.gap_wait.as_secs()
+                    );
+                    self.fail(&mut rec, &mut pass, &path, &name, None, &why)?;
+                }
                 continue;
             }
             if let Some((prev, why)) = self.bad_hash.get(&path)
@@ -357,8 +418,8 @@ impl Ingest {
                 }
                 continue;
             }
-            let info = match self.checked.get(&path) {
-                Some((prev, info)) if *prev == s => info.clone(),
+            let (info, digest) = match self.checked.get(&path) {
+                Some((prev, info, digest)) if *prev == s => (info.clone(), digest.clone()),
                 _ => {
                     let result = bundle::check_hashed(&path);
                     // The file changed while it was read: it is still arriving.
@@ -380,15 +441,30 @@ impl Ingest {
                                 }
                                 continue;
                             }
-                            self.checked.insert(path.clone(), (s, info.clone()));
-                            info
+                            // The signature names the content it was made for: a different
+                            // file under this name is, like a wrong checksum, maybe half here.
+                            if let Some(sg) = &sig
+                                && !self.opts.trust.keys.is_empty()
+                                && sg.sha256 != digest
+                            {
+                                let why = "content does not match its .sig file".to_string();
+                                if settled {
+                                    self.fail(&mut rec, &mut pass, &path, &name, None, &why)?;
+                                } else {
+                                    pass.waiting.push(format!("{name}: {why} (may still be arriving)"));
+                                    self.bad_hash.insert(path.clone(), (s, why));
+                                }
+                                continue;
+                            }
+                            self.checked.insert(path.clone(), (s, info.clone(), digest.clone()));
+                            (info, digest)
                         }
                         Err(e) => {
                             // With a checksum file the bundle may be a transfer that stalled:
                             // give it `settle` before calling it damaged. Without one, it has
                             // already settled to get here.
                             let why = format!("{e:#}");
-                            if sum.is_some() && !(self.opts.once && settled) {
+                            if announced && !(self.opts.once && settled) {
                                 pass.waiting.push(format!("{name}: {why} (may still be arriving)"));
                                 self.bad_hash.insert(path.clone(), (s, why));
                             } else {
@@ -399,7 +475,16 @@ impl Ingest {
                     }
                 }
             };
-            ready.push(Ready { path, name, size: s.size, info });
+            // Who made it. Nothing about a bundle is acted on before this: not its chain,
+            // not its sequence number, not its scope.
+            let key = match self.opts.trust.authenticate(sig.as_ref(), &digest) {
+                Ok(k) => k.map(|k| k.id.clone()),
+                Err(e) => {
+                    self.fail(&mut rec, &mut pass, &path, &name, Some(&info), &format!("{e:#}"))?;
+                    continue;
+                }
+            };
+            ready.push(Ready { path, name, size: s.size, info, digest, key });
         }
         self.schedule(&mut rec, &mut pass, ready)?;
         // Forget holds for bundles that are gone.
@@ -423,7 +508,38 @@ impl Ingest {
         }
         let mut touched: BTreeSet<String> = BTreeSet::new();
         let mut whole_touched = false;
+        rec.accepted_chains.extend(self.opts.accept_chains.iter().cloned());
+        let listed: BTreeSet<String> = self
+            .cfg
+            .iter()
+            .flat_map(|c| c.bundle.chains.iter().cloned())
+            .chain(rec.accepted_chains.iter().cloned())
+            .collect();
         for (chain, mut list) in chains {
+            // A chain is one sender's sequence of bundles for this side. An unknown one is
+            // someone else's sequence: its numbers say nothing about what is applied here, so
+            // a bundle made for another site, or an old one under a new chain id, would roll
+            // this mirror back. Known: applied before, or listed; the very first chain to
+            // arrive is taken as the one. (Where unsigned bundles are allowed and nothing is
+            // listed, chain ids are anyone's to write and are not policed.)
+            let known = rec.chains.contains_key(&chain) || listed.contains(&chain);
+            let first = rec.chains.is_empty() && listed.is_empty();
+            let unpoliced = self.opts.trust.allow_unsigned && listed.is_empty();
+            if !known && !first && !unpoliced {
+                let mut have: Vec<&str> =
+                    rec.chains.keys().map(String::as_str).chain(listed.iter().map(String::as_str)).collect();
+                have.sort();
+                have.dedup();
+                let why = format!(
+                    "chain {chain} is not one this side accepts (known: {}). If the sender started a new chain \
+                     (a new manifest), accept it with `cheval ingest --accept-chain {chain}` or `chains` in [bundle]",
+                    have.join(", ")
+                );
+                for r in list {
+                    self.fail(rec, pass, &r.path, &r.name, Some(&r.info), &why)?;
+                }
+                continue;
+            }
             list.sort_by_key(|r| r.info.sequence);
             // The newest full bundle of the whole mirror makes everything before it redundant.
             let reset = list.iter().rev().find(|r| r.info.full && r.info.whole).and_then(|r| r.info.sequence);
@@ -477,6 +593,7 @@ impl Ingest {
                 c.applied = seq;
                 c.last_bundle = r.name.clone();
                 c.at = now();
+                c.key = r.key.clone();
                 rec.held.remove(&r.name);
                 whole_touched |= r.info.whole;
                 touched.extend(r.info.repos.iter().cloned());
@@ -562,8 +679,20 @@ impl Ingest {
             (Some(c), Some(s)) => format!(" (chain {c}, sequence {s})"),
             _ => String::new(),
         };
+        let label = match &r.key {
+            Some(k) => format!("{label}, signed by {k}"),
+            None => format!("{label}, NOT signed"),
+        };
         println!("applying {}{label}", r.name);
-        match bundle::apply(&r.path, &self.opts.dest, self.opts.keep_deleted) {
+        // The bytes applied must be the bytes that were checked and authenticated.
+        let applied = bundle::apply_verified(
+            &r.path,
+            &self.opts.dest,
+            self.opts.keep_deleted,
+            crate::meter::Progress::Auto,
+            Some(&r.digest),
+        );
+        match applied {
             Ok(report) => {
                 rec.applied_total += 1;
                 rec.last = Some(Event {
@@ -575,6 +704,7 @@ impl Ingest {
                     files: report.files,
                     bytes: report.bytes,
                     at: now(),
+                    key: r.key.clone(),
                 });
                 self.archive(rec, &r.path)?;
                 pass.applied.push(r.name.clone());
@@ -589,20 +719,25 @@ impl Ingest {
 
     /// Move an applied bundle (and its checksum file) to done/, keeping the newest `keep_done`.
     fn archive(&mut self, rec: &mut Record, path: &Path) -> Result<()> {
-        let sum = bundle::checksum_path(path);
+        let (sum, sig) = (bundle::checksum_path(path), sign::sig_path(path));
         if self.opts.keep_done == 0 {
             std::fs::remove_file(path)?;
             let _ = std::fs::remove_file(&sum);
+            let _ = std::fs::remove_file(&sig);
             return Ok(());
         }
         let moved = move_into(path, &self.opts.done)?;
         if sum.exists() {
             let _ = std::fs::rename(&sum, bundle::checksum_path(&moved));
         }
+        if sig.exists() {
+            let _ = std::fs::rename(&sig, sign::sig_path(&moved));
+        }
         rec.done_files.push(moved.to_string_lossy().into_owned());
         while rec.done_files.len() > self.opts.keep_done {
             let old = PathBuf::from(rec.done_files.remove(0));
             let _ = std::fs::remove_file(bundle::checksum_path(&old));
+            let _ = std::fs::remove_file(sign::sig_path(&old));
             let _ = std::fs::remove_file(&old);
         }
         Ok(())
@@ -642,6 +777,10 @@ impl Ingest {
         if sum.exists() {
             let _ = std::fs::rename(&sum, bundle::checksum_path(&moved));
         }
+        let sig = sign::sig_path(path);
+        if sig.exists() {
+            let _ = std::fs::rename(&sig, sign::sig_path(&moved));
+        }
         let mut why = moved.as_os_str().to_owned();
         why.push(".reason");
         std::fs::write(PathBuf::from(why), format!("{}\n{reason}\n", now()))?;
@@ -670,7 +809,16 @@ mod tests {
 
     #[test]
     fn transfer_names_are_ignored() {
-        for n in [".hidden", "a.tar.partial", "a.tar.part", "a.tar.sha256", "a.tar~", "a.tar.filepart", "a.tar.tmp"] {
+        for n in [
+            ".hidden",
+            "a.tar.partial",
+            "a.tar.part",
+            "a.tar.sha256",
+            "a.tar.sig",
+            "a.tar~",
+            "a.tar.filepart",
+            "a.tar.tmp",
+        ] {
             assert!(ignored(n), "{n}");
         }
         for n in ["2026-11-16.tar", "debian.tar.zst", "bundle"] {

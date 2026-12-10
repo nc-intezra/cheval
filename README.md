@@ -129,7 +129,7 @@ See [`examples/cheval.toml`](examples/cheval.toml) for every option.
 | `import FILE…` | Convert `sources.list`, deb822 `.sources`, apt-mirror `mirror.list`, Refrapt config |
 | `sources --base-url URL [--deb822]` | Client configuration for the mirror |
 | `snapshot create [NAME] \| list \| delete NAME` | Hard-linked point-in-time copies |
-| `bundle create OUT.tar [--only NAME]… [--full] [--compress[=LEVEL]] \| apply IN.tar [--to DIR]` | Incremental transfer across an air gap, for the whole mirror or single repositories |
+| `bundle create OUT.tar [--only NAME]… [--full] [--compress[=LEVEL]] \| apply IN.tar [--to DIR] \| keygen KEY` | Incremental, signed transfer across an air gap, for the whole mirror or single repositories |
 | `ingest DROP [--to DIR] [--once] [--gap-wait D] [--verify off\|quick\|full]` | Receiving end of a data diode: apply bundles from a drop folder as they arrive, in order |
 | `daemon [--run-on-start]` | Stay up: run syncs on `[daemon] schedule`, keep status streams and the HTTP API alive |
 | `status listen [URL] [--http ADDR] [--forward URL]… [--hmac-key-file FILE]` | Receive the status stream on the far side of a diode: progress screen and HTTP API |
@@ -424,14 +424,41 @@ dev → test → prod by switching a symlink.
 ## Offline / air-gapped networks
 
 ```sh
+# once: a signing key. The secret half stays on the connected side.
+cheval bundle keygen /etc/cheval/bundle-signing.key
+#   connected side, cheval.toml:   [bundle]  signing_key  = "/etc/cheval/bundle-signing.key"
+#   isolated side,  cheval.toml:   [bundle]  trusted_keys = ["/etc/cheval/bundle-keys"]
+#   (put bundle-signing.key.pub in that directory, carried over by a path you trust)
+
 # connected side
 cheval sync
 cheval bundle create /media/usb/2026-11-13.tar     # first time: full; later: only changes
+#   writes 2026-11-13.tar, .tar.sha256 and .tar.sig: carry all three
 
-# isolated side (same cheval.toml, or --to DIR)
+# isolated side (same cheval.toml, or --to DIR --trusted-key FILE)
 cheval bundle apply /media/usb/2026-11-13.tar    # progress with time left on stderr; --no-progress to silence
 cheval verify --full
 ```
+
+**Signed bundles (since 0.9.0).** A bundle replaces files in the mirror it is applied to,
+signed indices included, so the isolated side is exactly as trustworthy as the bundles it
+takes. `bundle create` signs each bundle (Ed25519, over the SHA-256 of the whole file)
+and writes `NAME.sig` beside it. `bundle apply` and `ingest` apply a bundle only when
+that signature verifies with a key listed in `trusted_keys`, and check it before
+anything is written. The `.sha256` file only says the transfer was complete; anyone can
+write one.
+
+- A bundle without a signature, with a signature by an unknown key, or changed after
+  signing is refused. To take unsigned bundles from a sender older than 0.9.0, say so on
+  the receiving side: `--allow-unsigned`, or `allow_unsigned = true` in `[bundle]`.
+  **Upgrading:** a 0.9.0 receiver refuses the unsigned bundles it took before, until
+  one of the two is set up.
+- Keys are one line of text. `trusted_keys` takes files or directories of `*.pub`
+  files, so a key is rotated by adding the new `.pub`, switching the sender, and
+  removing the old one. The key id is printed by `keygen`, by `bundle create` and when
+  `ingest` starts: compare them.
+- The secret key must be readable by its owner only (`chmod 600`); cheval refuses it
+  otherwise.
 
 Bundles are tar files ordered so that applying them keeps the destination
 consistent, and they carry deletions. Files that are hard links of each other in the
@@ -484,6 +511,15 @@ systemctl edit cheval-ingest            # your drop folder; see the unit for an 
 systemctl enable --now cheval-ingest    # or, from a timer: cheval ingest DROP --once
 ```
 
+- **From the sender, and for this side.** A bundle is taken only when its `.sig` file
+  verifies with a trusted key (see above). One whose signature has not arrived waits
+  for it up to `--gap-wait`, then goes to `failed/`. Bundles are numbered per *chain*
+  (one per manifest on the sending side). The first chain to arrive is the one this
+  side follows; a bundle of any other chain is refused even when correctly signed, since
+  its numbering says nothing about what is applied here (a bundle made for another site
+  would roll this one back). When the sender does start a new chain (a new manifest),
+  accept it once with `cheval ingest DROP --accept-chain ID`, or list it in
+  `chains` in `[bundle]`. The record notes which key signed what.
 - **Complete before used.** A bundle is taken once its SHA-256 matches its `.sha256` file.
   Without one (an older sender, or `--no-checksum-file`), once its size and time have not
   changed for `--settle` (default 2 minutes); `--require-checksum` refuses those. Names
@@ -502,8 +538,8 @@ systemctl enable --now cheval-ingest    # or, from a timer: cheval ingest DROP -
 - **Interruptions are safe.** A bundle that was being applied stays in the drop folder
   and is applied again from the start; nothing is recorded until it is complete.
 - The mirror's free space is checked before each bundle; a bundle that does not fit waits.
-- Without a configuration file: `cheval ingest DROP --to /srv/mirror --state DIR` (no
-  verification). With `--to`, a configuration is read only when given with `-c`.
+- Without a configuration file: `cheval ingest DROP --to /srv/mirror --state DIR
+  --trusted-key /etc/cheval/bundle-keys` (no verification). With `--to`, a configuration is read only when given with `-c`.
 
 ## Status reporting, daemon and data diodes
 
@@ -596,6 +632,12 @@ the plans for what comes next.
 
 * HTTP and HTTPS upstreams only (no rsync/ftp). RPM and ISO support (since
   0.8.0) and the package registries (since 0.9.0) are experimental.
+* Requests go only to a repository's own URL (and, for crates, its `downloads`
+  location). A redirect may lead to another host, as mirrors redirect to CDNs, but not to
+  this machine or a private network (by address, or by what the name resolves to); set
+  `allow_private_redirects = true` on an entry whose internal upstream redirects to
+  another internal host. Behind a proxy the proxy resolves names, so only the address
+  written in the redirect can be checked.
 * Signature checks are cryptographic against the keys in `keyring`; key expiry and
   revocation are not evaluated — keep keyrings current.
 * A package replaced upstream under the same file name is swapped atomically, but

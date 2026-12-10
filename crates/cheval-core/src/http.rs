@@ -29,6 +29,8 @@ pub enum FetchError {
     Mismatch(String),
     Network(String),
     Io(String),
+    /// Not attempted: the URL or a redirect target is somewhere cheval will not go.
+    Refused(String),
     Cancelled,
 }
 
@@ -56,6 +58,7 @@ impl fmt::Display for FetchError {
             FetchError::Mismatch(m) => write!(f, "verification failed: {m}"),
             FetchError::Network(m) => write!(f, "network error: {m}"),
             FetchError::Io(m) => write!(f, "I/O error: {m}"),
+            FetchError::Refused(m) => write!(f, "refused: {m}"),
             FetchError::Cancelled => write!(f, "cancelled"),
         }
     }
@@ -88,7 +91,15 @@ impl Limiter {
 pub struct RepoHttp {
     pub idx: usize,
     pub base: Url,
+    /// Where requests may start: the repository's own URL, and the few other locations the
+    /// configuration names (a crates download host, an RPM metalink). Names read from
+    /// repository metadata never widen this.
+    roots: Vec<Url>,
     client: Client,
+    /// For redirect targets on another host: resolves names to public addresses only.
+    /// `None`: the same client (a proxy does the resolving, or `allow_private_redirects`).
+    public_client: Option<Client>,
+    allow_private_redirects: bool,
     headers: HeaderMap,
     /// Maximum wait for response headers.
     header_timeout: Duration,
@@ -101,22 +112,138 @@ fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
 }
 
+/// Is `url` at `root` or below it? Same scheme, host and port, and a path inside the root's
+/// (compared by whole path segments; a root naming a file matches only that file).
+pub fn url_within(url: &Url, root: &Url) -> bool {
+    if !same_origin(url, root) || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let (p, r) = (url.path(), root.path());
+    if r.ends_with('/') { p.starts_with(r) } else { p == r || p.strip_prefix(r).is_some_and(|x| x.starts_with('/')) }
+}
+
+/// An address no repository redirect should lead to: this machine, private and link-local
+/// networks (cloud metadata services live there), and ranges that are never a public host.
+pub fn is_internal_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_loopback()
+                || a.is_private()
+                || a.is_link_local()
+                || a.is_unspecified()
+                || a.is_broadcast()
+                || a.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10, carrier-grade NAT
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15, benchmarking
+                || o[0] >= 240 // reserved
+        }
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            if let Some(v4) = a.to_ipv4_mapped() {
+                return is_internal_ip(IpAddr::V4(v4));
+            }
+            // NAT64 (64:ff9b::/96) carries an IPv4 address in its last 32 bits.
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+                let v4 = std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+                return is_internal_ip(IpAddr::V4(v4));
+            }
+            a.is_loopback()
+                || a.is_unspecified()
+                || a.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // fc00::/7, unique local
+                || (s[0] & 0xffc0) == 0xfe80 // fe80::/10, link-local
+        }
+    }
+}
+
+/// A redirect target that is internal by its name alone: an internal IP literal, or
+/// `localhost`. (Names that only resolve to internal addresses are caught when connecting.)
+fn internal_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(a)) => is_internal_ip(a.into()),
+        Some(url::Host::Ipv6(a)) => is_internal_ip(a.into()),
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        None => true,
+    }
+}
+
+/// Resolver for redirect targets: drops internal addresses, so a public-looking name that
+/// points into the local network (including by DNS rebinding) cannot be connected to.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            let all: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let public: Vec<std::net::SocketAddr> = all.iter().copied().filter(|a| !is_internal_ip(a.ip())).collect();
+            if public.is_empty() {
+                let why =
+                    if all.is_empty() { "does not resolve" } else { "resolves only to private or local addresses" };
+                return Err(format!("redirect target {host} {why}").into());
+            }
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 impl RepoHttp {
     pub fn new(idx: usize, repo: &Repo, g: &Global) -> Result<RepoHttp> {
         let base = repo.base_url()?;
-        let mut b = Client::builder()
-            .user_agent(repo.user_agent(g))
-            .connect_timeout(Duration::from_secs(g.connect_timeout_secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(g.per_host)
-            .tcp_keepalive(Duration::from_secs(30));
-        if let Some(p) = &g.proxy {
-            b = b.proxy(reqwest::Proxy::all(p).context("global.proxy")?);
+        let builder = || -> Result<reqwest::ClientBuilder> {
+            let mut b = Client::builder()
+                .user_agent(repo.user_agent(g))
+                .connect_timeout(Duration::from_secs(g.connect_timeout_secs))
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(g.per_host)
+                .tcp_keepalive(Duration::from_secs(30));
+            if let Some(p) = &g.proxy {
+                b = b.proxy(reqwest::Proxy::all(p).context("global.proxy")?);
+            }
+            if let Some(ca) = &g.ca_bundle {
+                let pem = std::fs::read(ca).with_context(|| format!("ca_bundle {}", ca.display()))?;
+                for cert in reqwest::Certificate::from_pem_bundle(&pem).context("ca_bundle")? {
+                    b = b.add_root_certificate(cert);
+                }
+            }
+            Ok(b)
+        };
+        let mut b = builder()?;
+        // Redirect targets on other hosts get no client certificate and no credentials, and
+        // their names must resolve to public addresses. With a proxy the proxy resolves the
+        // name, so the check on the name itself is all that can be done here.
+        let proxied = g.proxy.is_some()
+            || ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+                .iter()
+                .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
+        let public_client = if repo.allow_private_redirects || proxied {
+            None
+        } else {
+            Some(builder()?.dns_resolver(Arc::new(PublicOnly)).build().context("building HTTP client")?)
+        };
+        let mut roots = vec![base.clone()];
+        if repo.format == crate::config::Format::Crates {
+            roots.push(Url::parse(&repo.crate_downloads()).with_context(|| format!("repo {}: downloads", repo.name))?);
         }
-        if let Some(ca) = &g.ca_bundle {
-            let pem = std::fs::read(ca).with_context(|| format!("ca_bundle {}", ca.display()))?;
-            for cert in reqwest::Certificate::from_pem_bundle(&pem).context("ca_bundle")? {
-                b = b.add_root_certificate(cert);
+        if let Some(ml) = &repo.metalink {
+            // What the configuration vouches for is the location up to the first
+            // placeholder: the file when they sit in the query, else the directory.
+            let fixed = ml.split('{').next().unwrap_or("");
+            if let Ok(mut u) = Url::parse(fixed) {
+                if !fixed.contains('?') && fixed.len() < ml.len() {
+                    let dir = u.path().rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_else(|| "/".into());
+                    u.set_path(&dir);
+                }
+                u.set_query(None);
+                u.set_fragment(None);
+                roots.push(u);
             }
         }
         let mut headers = HeaderMap::new();
@@ -170,7 +297,10 @@ impl RepoHttp {
         Ok(RepoHttp {
             idx,
             base,
+            roots,
             client: b.build().context("building HTTP client")?,
+            public_client,
+            allow_private_redirects: repo.allow_private_redirects,
             headers,
             header_timeout: Duration::from_secs(g.connect_timeout_secs + g.stall_timeout_secs),
         })
@@ -185,20 +315,56 @@ impl RepoHttp {
             .filter(|s| !s.is_empty())
             .map(|s| utf8_percent_encode(s, SEGMENT).to_string())
             .collect();
-        self.base.join(&enc.join("/")).map_err(|e| anyhow!("bad path {rel:?}: {e}"))
+        let url = self.base.join(&enc.join("/")).map_err(|e| anyhow!("bad path {rel:?}: {e}"))?;
+        if !url_within(&url, &self.base) {
+            bail!("path {rel:?} leads outside the repository ({})", self.base);
+        }
+        Ok(url)
     }
 
     /// URL for a path that is sent verbatim (legacy servers expecting raw `%xx`).
+    /// `None` when the path would lead anywhere but below the repository's URL: a name such
+    /// as `http://host/x` or `//host/x` read from an index is a URL of its own to `join`.
     pub fn url_raw(&self, rel: &str) -> Option<Url> {
-        self.base.join(rel.trim_start_matches("./")).ok()
+        self.base.join(rel.trim_start_matches("./")).ok().filter(|u| url_within(u, &self.base))
+    }
+
+    /// A URL below the repository's own, from a relative path that is sent as written.
+    /// Refuses whatever `join` would turn into another host or a path outside the base.
+    pub fn url_below(&self, rel: &str) -> Result<Url> {
+        if rel.chars().any(|c| c.is_control() || c == '\\' || c == '?' || c == '#') {
+            bail!("path {rel:?} contains characters that are not allowed in a repository path");
+        }
+        self.url_raw(rel).ok_or_else(|| anyhow!("path {rel:?} leads outside the repository ({})", self.base))
+    }
+
+    /// One of the hosts the configuration names (the repository's, a crates download host).
+    fn is_home(&self, url: &Url) -> bool {
+        self.roots.iter().any(|r| r.host_str() == url.host_str())
+    }
+
+    /// May a request start here? See `roots`.
+    pub fn allowed(&self, url: &Url) -> bool {
+        matches!(url.scheme(), "http" | "https") && self.roots.iter().any(|r| url_within(url, r))
     }
 
     /// GET following redirects by hand: credentials and custom headers are only
     /// ever sent to the repository's own origin, never to a redirect target.
+    ///
+    /// Requests start only inside the repository (`allowed`). A redirect may leave it, as
+    /// mirrors redirect to CDNs, but not for this machine or a private network: see
+    /// `allow_private_redirects`.
     pub async fn get(&self, url: &Url, offset: u64) -> Result<Response, FetchError> {
+        if !self.allowed(url) {
+            return Err(FetchError::Refused(format!("{url} is outside the repository's URL ({})", self.base)));
+        }
         let mut cur = url.clone();
         for _ in 0..10 {
-            let mut req = self.client.get(cur.clone());
+            // The hosts the configuration names are as trusted as their URLs; any other
+            // host is foreign.
+            let home = self.is_home(&cur);
+            let client = if home { &self.client } else { self.public_client.as_ref().unwrap_or(&self.client) };
+            let mut req = client.get(cur.clone());
             if same_origin(&cur, &self.base) {
                 req = req.headers(self.headers.clone());
             }
@@ -217,7 +383,14 @@ impl RepoHttp {
                     .ok_or_else(|| FetchError::Network("redirect without Location".into()))?;
                 cur = cur.join(loc).map_err(|e| FetchError::Network(format!("bad redirect: {e}")))?;
                 if !matches!(cur.scheme(), "http" | "https") {
-                    return Err(FetchError::Network(format!("redirect to unsupported scheme {}", cur.scheme())));
+                    return Err(FetchError::Refused(format!("redirect to unsupported scheme {}", cur.scheme())));
+                }
+                if !self.allow_private_redirects && !self.is_home(&cur) && internal_host(&cur) {
+                    return Err(FetchError::Refused(format!(
+                        "redirect to {} (a local or private address); set allow_private_redirects = true \
+                         on this repository if that is intended",
+                        cur.host_str().unwrap_or("?")
+                    )));
                 }
                 continue;
             }
@@ -558,5 +731,102 @@ impl Net {
         }
         tokio::fs::rename(&part, job.dest).await.map_err(io)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn rh(repo: &str) -> RepoHttp {
+        let cfg: Config =
+            toml::from_str(&format!("[global]\nbase_path = \"/x\"\n[[repo]]\nname = \"r\"\n{repo}\n")).unwrap();
+        RepoHttp::new(0, &cfg.repos[0], &cfg.global).unwrap()
+    }
+
+    #[test]
+    fn urls_stay_below_the_repository() {
+        let r = rh("url = \"https://repo.example/maven2\"\nformat = \"maven\"\npackages = [\"g:a:1\"]");
+        let ok = r.url_below("org/x/lib/1/lib-1.pom").unwrap();
+        assert_eq!(ok.as_str(), "https://repo.example/maven2/org/x/lib/1/lib-1.pom");
+        assert!(r.allowed(&ok));
+        // What `Url::join` reads as a URL of its own, or as a way up and out.
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "http:localhost:9002/a/1/a-1.pom",
+            "//internal.example/a",
+            "/etc/passwd",
+            "../other/x",
+            "a/../../x",
+            "a\\..\\x",
+            "x?y=1",
+            "ftp://h/x",
+        ] {
+            assert!(r.url_below(bad).is_err(), "{bad} must be refused");
+            assert!(r.url_raw(bad).is_none_or(|u| url_within(&u, &r.base)), "{bad}");
+        }
+        assert!(r.url_for("../x").is_err());
+        for outside in [
+            "https://repo.example/other/x",
+            "https://repo.example/maven2x/y",
+            "http://repo.example/maven2/x",
+            "https://repo.example:8443/maven2/x",
+            "https://repo.example.evil.test/maven2/x",
+            "https://user@repo.example/maven2/x",
+        ] {
+            assert!(!r.allowed(&Url::parse(outside).unwrap()), "{outside}");
+        }
+    }
+
+    #[test]
+    fn configured_locations_are_the_only_other_roots() {
+        let r = rh("url = \"https://index.crates.io/\"\nformat = \"crates\"\npackages = [\"serde\"]");
+        assert!(r.allowed(&Url::parse("https://static.crates.io/crates/serde/1.0.0/download").unwrap()));
+        assert!(!r.allowed(&Url::parse("https://static.crates.io/other").unwrap()));
+        assert!(!r.allowed(&Url::parse("https://static.crates.io.evil.test/crates/x").unwrap()));
+        let r = rh(
+            "url = \"https://dl.example/epel/{release}/Everything/{arch}/\"\nformat = \"rpm\"\nreleases = [\"9\"]\n\
+             arches = [\"x86_64\"]\nmetalink = \"https://mirrors.example/metalink?repo=epel-{release}&arch={arch}\"",
+        );
+        assert!(r.allowed(&Url::parse("https://mirrors.example/metalink?repo=epel-9&arch=x86_64").unwrap()));
+        assert!(!r.allowed(&Url::parse("https://mirrors.example/other").unwrap()));
+    }
+
+    #[test]
+    fn internal_addresses() {
+        for a in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+        ] {
+            assert!(is_internal_ip(a.parse().unwrap()), "{a}");
+        }
+        for a in ["8.8.8.8", "151.101.1.1", "2606:4700::1111", "100.128.0.1", "172.32.0.1"] {
+            assert!(!is_internal_ip(a.parse().unwrap()), "{a}");
+        }
+        for u in
+            ["http://localhost/x", "http://a.localhost:8080/", "http://[::1]/", "http://2130706433/", "http://0x7f.1/"]
+        {
+            assert!(internal_host(&Url::parse(u).unwrap()), "{u}");
+        }
+        assert!(!internal_host(&Url::parse("https://deb.debian.org/").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn redirect_resolver_drops_internal_addresses() {
+        use reqwest::dns::Resolve;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let err = PublicOnly.resolve(name).await.err().expect("localhost must not resolve for a redirect");
+        assert!(err.to_string().contains("localhost"), "{err}");
     }
 }

@@ -110,6 +110,22 @@ exclude_packages = ['-dbg(sym)?$']          # skip debug packages
 check_valid_until = false                 # vendor forgets to refresh Valid-Until
 # mirror_dir = "vendor/apt"               # override the on-disk location
 # publish_partial = true                  # publish even when some packages failed
+# allow_private_redirects = true          # an internal upstream that redirects to another
+#                                         # internal host (refused by default)
+
+# --- Bundles: who may feed an offline mirror -----------------------------------------------
+# `cheval bundle keygen /etc/cheval/bundle-signing.key` makes the pair. The sending side
+# signs every bundle (NAME.sig beside it); the receiving side applies only bundles signed
+# by a key it lists, and `ingest` only those of the chain it knows.
+#
+#   sending side:
+#     [bundle]
+#     signing_key = "/etc/cheval/bundle-signing.key"    # secret; chmod 600
+#   receiving side:
+#     [bundle]
+#     trusted_keys = ["/etc/cheval/bundle-keys"]        # *.pub files, or a single file
+#     # chains = ["6bfd22ced0576282"]                   # default: the first chain to arrive
+#     # allow_unsigned = true                           # take unsigned bundles (pre-0.9 senders)
 
 # --- Daemon: scheduled runs (cheval daemon / cheval-daemon.service) ------------------------
 # Instead of a timer, `cheval daemon` stays up, runs syncs on this schedule and keeps the

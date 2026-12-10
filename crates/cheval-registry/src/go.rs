@@ -54,6 +54,39 @@ pub fn unescape(s: &str) -> Option<String> {
     (!bang).then_some(o)
 }
 
+/// A module path as Go defines it (`module.CheckPath`, a little wider): elements of ASCII
+/// letters, digits and `- . _ ~`, separated by single slashes, none empty, none starting or
+/// ending with a dot. Module paths come from `go.mod` files, which their authors write.
+pub fn path_ok(m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= 500
+        && m.split('/').all(|e| {
+            !e.is_empty()
+                && !e.starts_with('.')
+                && !e.ends_with('.')
+                && e.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+        })
+}
+
+/// A version as it may appear in a proxy path: `v`, then semver's characters.
+pub fn version_ok(v: &str) -> bool {
+    v.len() > 1
+        && v.len() <= 200
+        && v.starts_with('v')
+        && !v.contains("..")
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
+fn check_mv(m: &str, v: &str) -> Result<()> {
+    if !path_ok(m) {
+        bail!("go: {m:?} is not a module path (unexpected characters)");
+    }
+    if !version_ok(v) {
+        bail!("go: {m}: {v:?} is not a version");
+    }
+    Ok(())
+}
+
 /// A pseudo-version (`v0.0.0-20240101120000-abcdef123456` and its variants): not listed
 /// in `@v/list`.
 pub fn is_pseudo(v: &str) -> bool {
@@ -210,13 +243,13 @@ struct Need {
 
 pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
     let repo = ctx.repo;
-    let base = ctx.base.clone();
     let mut plan = Plan::default();
     let mut need: BTreeMap<(String, String), Need> = BTreeMap::new();
 
     for l in &repo.lockfiles {
         let text = std::fs::read_to_string(l).with_context(|| format!("{}", l.display()))?;
         for ((m, v), (zh, mh)) in read_go_sum(&text).with_context(|| format!("{}", l.display()))? {
+            check_mv(&m, &v).with_context(|| format!("{}", l.display()))?;
             let e = need.entry((m, v)).or_insert(Need { zip: false, zip_h1: None, mod_h1: None });
             if zh.is_some() {
                 e.zip = true;
@@ -232,11 +265,11 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
     let mut roots: Vec<(String, String)> = Vec::new();
     for s in &repo.packages {
         let (m, v) = s.split_once('@').map(|(m, v)| (m.trim(), v.trim())).unwrap_or((s.trim(), "latest"));
-        if m.is_empty() || m.contains(char::is_whitespace) {
+        if !path_ok(m) {
             bail!("go: bad package {s:?} (expected module@version)");
         }
         let v = if v == "latest" {
-            let url = base.join(&format!("{}/@latest", escape(m)))?;
+            let url = ctx.url(&format!("{}/@latest", escape(m)))?;
             let Some((_, data)) = ctx.fetch(&url).await? else { bail!("go: module {m} not found ({url})") };
             let j: serde_json::Value = serde_json::from_slice(&data).with_context(|| format!("{url}"))?;
             j.get("Version").and_then(|v| v.as_str()).with_context(|| format!("{url}: no Version"))?.to_string()
@@ -246,6 +279,7 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
             }
             v.to_string()
         };
+        check_mv(m, &v)?;
         roots.push((m.to_string(), v));
     }
     let mut mods: BTreeMap<(String, String), Vec<u8>> = BTreeMap::new();
@@ -258,13 +292,10 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
         }
         let batch: Vec<(String, String)> =
             std::mem::take(&mut frontier).into_iter().filter(|k| seen.insert(k.clone())).collect();
-        let got = par(batch, ctx.parallel(), |(m, v)| {
-            let base = base.clone();
-            async move {
-                let url = base.join(&format!("{}/@v/{}.mod", escape(&m), escape(&v)))?;
-                let r = ctx.immutable(&url).await?;
-                Ok::<_, anyhow::Error>((m, v, url, r))
-            }
+        let got = par(batch, ctx.parallel(), |(m, v)| async move {
+            let url = ctx.url(&format!("{}/@v/{}.mod", escape(&m), escape(&v)))?;
+            let r = ctx.immutable(&url).await?;
+            Ok::<_, anyhow::Error>((m, v, url, r))
         })
         .await;
         for r in got {
@@ -277,6 +308,12 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
                 continue;
             };
             for (rm, rv) in requires(&String::from_utf8_lossy(&data)) {
+                // A requirement is a name someone else wrote: it must be a module path and
+                // nothing more before it becomes part of a URL.
+                if let Err(e) = check_mv(&rm, &rv) {
+                    ctx.warn(format!("{m}@{v}: requirement skipped: {e:#}"));
+                    continue;
+                }
                 frontier.push((rm, rv));
             }
             mods.insert((m, v), data);
@@ -300,16 +337,13 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
     let items: Vec<((String, String), Need)> = need.into_iter().collect();
     let n_versions = items.len();
     let n_zips = items.iter().filter(|(_, n)| n.zip).count();
-    let got = par(items, ctx.parallel(), |((m, v), n)| {
-        let base = base.clone();
-        async move {
-            let dir = format!("{}/@v/{}", escape(&m), escape(&v));
-            let mod_url = base.join(&format!("{dir}.mod"))?;
-            let info_url = base.join(&format!("{dir}.info"))?;
-            let m_r = ctx.immutable(&mod_url).await?;
-            let i_r = ctx.immutable(&info_url).await?;
-            Ok::<_, anyhow::Error>((m, v, n, dir, mod_url, info_url, m_r, i_r))
-        }
+    let got = par(items, ctx.parallel(), |((m, v), n)| async move {
+        let dir = format!("{}/@v/{}", escape(&m), escape(&v));
+        let mod_url = ctx.url(&format!("{dir}.mod"))?;
+        let info_url = ctx.url(&format!("{dir}.info"))?;
+        let m_r = ctx.immutable(&mod_url).await?;
+        let i_r = ctx.immutable(&info_url).await?;
+        Ok::<_, anyhow::Error>((m, v, n, dir, mod_url, info_url, m_r, i_r))
     })
     .await;
     let mut listed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -331,7 +365,7 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
             None => ctx.warn(format!("go: {m}@{v}: no .info upstream")),
         }
         if n.zip {
-            let url = base.join(&format!("{dir}.zip"))?;
+            let url = ctx.url(&format!("{dir}.zip"))?;
             plan.want(Want {
                 dest: ctx.local(&url)?,
                 url,
@@ -345,7 +379,7 @@ pub async fn plan(ctx: &Ctx<'_>) -> Result<Plan> {
     }
     // @v/list per module: release versions mirrored now or before.
     for (m, vs) in &listed {
-        let list_url = base.join(&format!("{}/@v/list", escape(m)))?;
+        let list_url = ctx.url(&format!("{}/@v/list", escape(m)))?;
         let dir = ctx.local(&list_url)?.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let mut all: BTreeSet<String> = vs.iter().cloned().collect();
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -379,6 +413,45 @@ mod tests {
         assert_eq!(unescape("github.com/!azure/x").unwrap(), "github.com/Azure/x");
         assert!(unescape("bad!").is_none());
         assert!(unescape("Bad").is_none());
+    }
+
+    #[test]
+    fn hostile_module_paths_are_refused() {
+        for ok in [
+            "golang.org/x/net",
+            "github.com/Azure/azure-sdk-for-go/sdk/azcore",
+            "gopkg.in/yaml.v3",
+            "example.com/a_b/c~d",
+        ] {
+            assert!(path_ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "http://h/x",
+            "https:h/x",
+            "//h/x",
+            "/abs",
+            "a//b",
+            "a/../b",
+            "a/./b",
+            ".hidden/x",
+            "a/b.",
+            "a b",
+            "a?b",
+            "a#b",
+            "a\\b",
+            "a%2f",
+            "a@b",
+            "a:b",
+        ] {
+            assert!(!path_ok(bad), "{bad}");
+        }
+        for ok in ["v1.2.3", "v0.0.0-20240101120000-abcdef123456", "v2.0.0+incompatible", "v1.0.0-rc.1"] {
+            assert!(version_ok(ok), "{ok}");
+        }
+        for bad in ["", "v", "1.2.3", "v1/../x", "v1..2", "v1 2", "v1?x", "v1@x"] {
+            assert!(!version_ok(bad), "{bad}");
+        }
     }
 
     #[test]
