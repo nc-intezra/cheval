@@ -49,6 +49,12 @@ points those names at the mirror. APT and RPM behaviour is unchanged.
   paths, and nothing from another host is stored. Redirects may still lead to another host
   (CDNs), but not to this machine or a private or link-local address, by literal or by
   what the name resolves to; `allow_private_redirects = true` on an entry permits it
+- **Security, smaller items from the same assessment.** `probe` writes the indices it
+  inspects to private temporary files with random names (they were predictable
+  `/tmp/cheval-probe-<pid>` paths, which another local user could plant as symlinks;
+  CHV-09). The Apache and nginx examples for APT mirrors no longer serve downloads
+  still in progress (`*.cheval-part`), and say when HTTPS is needed (CHV-16). `url` is
+  updated to 2.5.9 (RUSTSEC-2026-0592; the affected function was not used)
 - New crate `cheval-registry`. Checked against the real clients: `cargo fetch --locked`
   and `cargo generate-lockfile` against a mirror of crates.io, and `go get`/`go run`
   against a mirrored proxy, with the hashes Go records matching cheval's

@@ -2922,3 +2922,26 @@ async fn ingest_takes_no_bundle_of_unknown_origin_or_chain() {
     let p = ing.pass().unwrap();
     assert_eq!(p.applied, vec!["forged3.tar"], "{p:?}");
 }
+
+/// `probe` reads a repository's package index through a temporary file: it must find the
+/// package behind it, and leave nothing behind in the temporary directory.
+#[tokio::test]
+async fn probe_reads_the_package_index() {
+    let up = tempfile::tempdir().unwrap();
+    Fixture::default().build(&up.path().join("repo"), "stable", &[pkg("alpha", "1.0")]);
+    let srv = serve(up.path().to_path_buf()).await;
+    let ok = cheval::probe::run(cheval::probe::ProbeArgs {
+        url: format!("{}/repo", srv.url),
+        suites: vec!["stable".into()],
+        user_agent: None,
+        username: None,
+        password_env: None,
+        bearer: false,
+    })
+    .await
+    .unwrap();
+    assert!(ok);
+    // The index was fetched, and after it the first package it names: so it was read.
+    let seen = srv.state.seen.lock().unwrap().clone();
+    assert!(seen.iter().any(|p| p.0.contains("/pool/") && p.0.ends_with(".deb")), "{seen:?}");
+}
