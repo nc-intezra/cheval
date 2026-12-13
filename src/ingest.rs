@@ -282,7 +282,17 @@ impl Ingest {
         std::fs::create_dir_all(&opts.dest).with_context(|| format!("creating {}", opts.dest.display()))?;
         let lock_path = opts.state.join("ingest.lock");
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
-        if lock.try_lock().is_err() {
+        // A lock just released can look held for a moment: a process forked meanwhile (by
+        // any thread) shares the old file description until it execs. So ask a few times.
+        let mut held = lock.try_lock().is_err();
+        for _ in 0..40 {
+            if !held {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            held = lock.try_lock().is_err();
+        }
+        if held {
             bail!("another `cheval ingest` is running (lock {})", lock_path.display());
         }
         Ok(Ingest {
