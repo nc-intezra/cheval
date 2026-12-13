@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `format = "pypi"`, planning only: Python packages chosen by a download ranking (the
+  public "Top PyPI Packages" list by default, fetched each run), a block list (the large
+  AI/ML frameworks by default), release age (`min_age_days`, default 30), the newest
+  `keep_versions` releases per client Python, and wheels for the chosen `python` versions
+  and `platforms`, with the source archive only where no wheel fits. `cheval sync
+  --dry-run` reports what the rules select and how large it is; a real run refuses until
+  the dependency walk and index writing exist. `examples/pypi.toml`
+
 ## v0.9.1
 
 Ubuntu release upgrades: the files `do-release-upgrade` needs beyond the packages.

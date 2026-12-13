@@ -19,6 +19,7 @@ pub mod cargo;
 pub mod engine;
 pub mod go;
 pub mod maven;
+pub mod pypi;
 pub mod verify;
 
 pub use engine::{Env, sync_entry};

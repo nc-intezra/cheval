@@ -24,6 +24,7 @@ toml.workspace = true
 url.workspace = true
 walkdir.workspace = true
 percent-encoding.workspace = true
+pep440_rs.workspace = true
 zip.workspace = true
 
 [dev-dependencies]

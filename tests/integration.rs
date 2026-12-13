@@ -110,7 +110,11 @@ async fn serve(root: PathBuf) -> Server {
                     let _ = sock.write_all(&reply("503 Service Unavailable", "", b"busy")).await;
                     return;
                 }
-                let file = root.join(path.trim_start_matches('/'));
+                let mut file = root.join(path.trim_start_matches('/'));
+                // A directory answers with its index.json (Simple API project pages).
+                if path.ends_with('/') {
+                    file = file.join("index.json");
+                }
                 let Ok(data) = std::fs::read(&file) else {
                     let _ = sock.write_all(&reply("404 Not Found", "", b"nope")).await;
                     return;
@@ -3071,4 +3075,117 @@ async fn unlisted_files_are_taken_by_name_for_meta_release() {
     // Nothing vouches for such files, so a strict entry refuses them.
     let strict = format!("{entry}verify = \"require\"\nkeyring = \"/nonexistent\"\n");
     assert!(cfg_of(base.path(), &strict).validate().is_err());
+}
+
+// ---------------------------------------------------------------- pypi (planning)
+
+/// A project page of a fake Simple API index: (file name, requires-python, upload date, size).
+fn pypi_project(up: &Path, url: &str, name: &str, files: &[(&str, Option<&str>, &str, u64)]) {
+    let list: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(f, rp, when, size)| {
+            serde_json::json!({"filename": f, "url": format!("{url}/packages/ab/cd/{f}"), "hashes": {"sha256": sha256(f.as_bytes())},
+                "requires-python": rp, "size": size, "upload-time": format!("{when}T00:00:00.000000Z"), "yanked": false})
+        })
+        .collect();
+    let page = serde_json::json!({"meta": {"api-version": "1.4"}, "name": name, "files": list, "versions": []});
+    let d = up.join("simple").join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("index.json"), page.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn pypi_dry_run_reports_what_the_rules_select() {
+    let (up, base) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let srv = serve(up.path().to_path_buf()).await;
+    let old = "2024-01-01";
+    pypi_project(
+        up.path(),
+        &srv.url,
+        "pure",
+        &[
+            ("pure-1.0-py3-none-any.whl", None, old, 100),
+            ("pure-1.0.tar.gz", None, old, 1000),
+            ("pure-2.0-py3-none-any.whl", Some(">=3.10"), old, 200),
+            ("pure-2.0.tar.gz", Some(">=3.10"), old, 2000),
+            ("pure-3.0-py3-none-any.whl", None, "2099-01-01", 400), // not yet a month old
+            ("pure-3.0rc1-py3-none-any.whl", None, old, 800),
+        ],
+    );
+    pypi_project(
+        up.path(),
+        &srv.url,
+        "compiled",
+        &[
+            ("compiled-1.0-cp310-cp310-manylinux_2_28_x86_64.whl", None, old, 10_000),
+            ("compiled-1.0-cp311-cp311-manylinux_2_28_x86_64.whl", None, old, 20_000),
+            ("compiled-1.0-cp311-cp311-manylinux_2_28_aarch64.whl", None, old, 40_000),
+            ("compiled-1.0-cp311-cp311-win_amd64.whl", None, old, 80_000),
+            ("compiled-1.0-cp39-cp39-manylinux_2_28_x86_64.whl", None, old, 160_000),
+            ("compiled-1.0.tar.gz", None, old, 320_000),
+        ],
+    );
+    pypi_project(up.path(), &srv.url, "srconly", &[("srconly-0.5.tar.gz", None, old, 5_000_000)]);
+    pypi_project(
+        up.path(),
+        &srv.url,
+        "torch",
+        &[("torch-2.0-cp311-cp311-manylinux_2_28_x86_64.whl", None, old, 900_000_000)],
+    );
+    pypi_project(
+        up.path(),
+        &srv.url,
+        "extra",
+        &[("extra-1.0-py3-none-any.whl", None, old, 7), ("extra-0.9-py3-none-any.whl", None, old, 9)],
+    );
+    let ranking = |names: &[&str]| {
+        let rows: Vec<serde_json::Value> =
+            names.iter().map(|n| serde_json::json!({"download_count": 1, "project": n})).collect();
+        std::fs::write(up.path().join("top.json"), serde_json::json!({"last_update": "x", "rows": rows}).to_string())
+            .unwrap();
+    };
+    ranking(&["Pure", "compiled", "srconly", "torch", "gone"]);
+    let entry = |extra: &str| {
+        format!(
+            "[[repo]]\nname = \"pypi\"\nformat = \"pypi\"\nurl = \"{u}/simple/\"\ndownloads = \"{u}/packages/\"\nranking = \"{u}/top.json\"\n{extra}\n",
+            u = srv.url
+        )
+    };
+    let dry = SyncOptions { dry_run: true, ..Default::default() };
+    let pending = |r: &Run| (r.summary.repos[0].pending_files, r.summary.repos[0].pending_bytes);
+
+    // The ranking minus the block list; the newest stable release old enough; wheels for
+    // Python 3.10+ on x86_64; the source archive only where no wheel fits.
+    let r = sync_with(base.path(), &entry("keep_versions = 1"), dry.clone()).await.unwrap();
+    assert!(r.summary.success());
+    assert_eq!(pending(&r), (4, 200 + 10_000 + 20_000 + 5_000_000), "{:?}", r.logs);
+    assert!(r.has_log("4 from the ranking (5 listed, 1 blocked)"));
+    assert!(r.has_log("client Pythons: 3.10 to 3.11"));
+    assert!(r.has_log("1 projects come as source archives only") && r.has_log("srconly"));
+    assert!(r.has_log("1 projects are not in the index") && r.has_log("gone"));
+    let mirrored = std::fs::read_dir(base.path().join("mirror")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(mirrored, 0, "a dry run writes nothing into the mirror");
+    assert!(!base.path().join("state/pypi-ranking-pypi.json").exists(), "nor does it keep the ranking");
+
+    // More releases, another platform, all sources, a named project and a pin.
+    let lock = base.path().join("requirements.txt");
+    std::fs::write(&lock, "extra==0.9 --hash=sha256:00\n").unwrap();
+    let more = entry(&format!(
+        "keep_versions = 2\nplatforms = [\"x86_64\", \"aarch64\"]\nsdists = \"all\"\npackages = [\"torch\"]\nlockfiles = [{lock:?}]\ntop = 2"
+    ));
+    let r = sync_with(base.path(), &more, dry.clone()).await.unwrap();
+    // pure 1.0+2.0 (wheel+source each), compiled (3 wheels + source), torch (named beats block), extra 1.0 + pinned 0.9.
+    assert_eq!(pending(&r).0, 4 + 4 + 1 + 2, "{:?}", r.logs);
+    assert!(r.has_log("2 from the ranking (5 listed, 0 blocked), 2 named"));
+
+    // A real run is refused until the mirror's own index can be written.
+    let r = sync_with(base.path(), &entry(""), SyncOptions::default()).await.unwrap();
+    assert!(!r.summary.success());
+    assert_eq!(std::fs::read_dir(base.path().join("mirror")).map(|d| d.count()).unwrap_or(0), 0);
+
+    // Settings of other formats are refused, and so are unknown platforms.
+    assert!(cfg_of(base.path(), &entry("platforms = [\"sparc\"]")).validate().is_err());
+    assert!(cfg_of(base.path(), &entry("suites = [\"x\"]")).validate().is_err());
+    let crates = "[[repo]]\nname = \"c\"\nformat = \"crates\"\nurl = \"https://index.crates.io/\"\npackages = [\"a\"]\ntop = 5\n";
+    assert!(cfg_of(base.path(), crates).validate().is_err());
 }

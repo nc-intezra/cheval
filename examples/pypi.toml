@@ -1,0 +1,37 @@
+# Python packages from PyPI (planning only in this version).
+#
+# PyPI is tens of TB, so cheval takes it by rule: the projects of a download ranking, minus
+# a block list; of each, the newest stable releases that are at least a month old; of each
+# release, the wheels your Pythons and platforms can install.
+#
+# This version plans and reports. Run
+#
+#     cheval -c pypi.toml sync --dry-run
+#
+# to see how many projects and files the rules select and how large they are, and adjust
+# before anything is downloaded. Mirroring itself follows in a later version.
+
+[global]
+base_path = "/srv/cheval"
+
+[[repo]]
+name   = "pypi"
+format = "pypi"
+url    = "https://pypi.org/simple/"
+
+# Which projects. All of these have defaults; the entry above is enough.
+# ranking  = "top-pypi-packages"    # the public list of the 15,000 most-downloaded projects,
+#                                   # fetched each run; or a URL, a file, or "none"
+# top      = 5000                   # only the first N of the ranking
+# packages = ["ansible", "numpy>=2"]                    # always in, whatever rank or block list
+# lockfiles = ["/srv/cheval/locks/app/requirements.txt"]  # name==version lines: exact versions
+# block    = ["torch", "tensorflow*", "nvidia-*"]       # replaces the built-in list of large
+#                                                       # AI/ML frameworks; [] blocks nothing
+
+# Which files of each project.
+# python        = ">=3.10"          # the clients' Python versions
+# platforms     = ["x86_64"]        # also "aarch64"
+# keep_versions = 3                 # newest N releases per Python version
+# min_age_days  = 30                # leave out anything uploaded more recently
+# prereleases   = false
+# sdists        = "fallback"        # source archive only where no wheel fits; "all"; "never"

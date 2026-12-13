@@ -518,6 +518,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                         cheval::config::Format::Crates => "index cksum (index over HTTPS)",
                         cheval::config::Format::Go if !r.lockfiles.is_empty() => "go.sum h1 hashes",
                         cheval::config::Format::Go => "h1 hashes only with go.sum (else HTTPS only)",
+                        cheval::config::Format::Pypi => "index SHA-256 (index over HTTPS)",
                         _ => ".sha1 files (over HTTPS)",
                     };
                     println!(
@@ -536,6 +537,23 @@ fn real_main(cli: Cli) -> Result<i32> {
                         r.lockfiles.iter().map(|l| l.display().to_string()).collect::<Vec<_>>().join(" "),
                         if r.dev_dependencies { " +dev-dependencies" } else { "" }
                     );
+                    if r.format == cheval::config::Format::Pypi {
+                        println!(
+                            "      ranking {}{}  python {}  platforms [{}]  newest {} releases, {} days old  sdists {:?}\n      \
+                             block [{}]\n      planning only in this version: sync --dry-run",
+                            r.ranking.as_deref().unwrap_or("top-pypi-packages"),
+                            r.top.map(|n| format!(" (first {n})")).unwrap_or_default(),
+                            r.python.as_deref().unwrap_or(">=3.10"),
+                            if r.platforms.is_empty() { "x86_64".to_string() } else { r.platforms.join(" ") },
+                            r.keep_versions.unwrap_or(3),
+                            r.min_age_days.unwrap_or(30),
+                            r.sdists.unwrap_or_default(),
+                            match &r.block {
+                                Some(b) => b.join(" "),
+                                None => cheval::config::PYPI_DEFAULT_BLOCK.join(" "),
+                            },
+                        );
+                    }
                     continue;
                 }
                 if r.format != cheval::config::Format::Apt {
@@ -644,6 +662,10 @@ fn real_main(cli: Cli) -> Result<i32> {
                             } else {
                                 url.clone()
                             },
+                        ),
+                        cheval::config::Format::Pypi => println!(
+                            "# {name}: Python packages. Not mirrored yet: this version only plans (sync --dry-run).\n",
+                            name = r.name,
                         ),
                         _ => println!(
                             "<!-- {name}: Maven. With DNS pointing {host} at the mirror, Maven needs no settings.\n\

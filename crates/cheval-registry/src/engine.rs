@@ -205,6 +205,7 @@ pub async fn sync_entry(env: &Env<'_>, idx: usize, repo: &Repo, staging: &Path, 
         Format::Crates => crate::cargo::plan(&ctx).await,
         Format::Go => crate::go::plan(&ctx).await,
         Format::Maven => crate::maven::plan(&ctx).await,
+        Format::Pypi => crate::pypi::plan(&ctx).await,
         f => bail!("internal: {f} entry given to the registry backend"),
     };
     let plan = match plan {

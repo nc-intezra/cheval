@@ -173,12 +173,50 @@ pub enum Format {
     Go,
     /// Maven artifacts from a Maven 2 layout repository (`repo.maven.apache.org/maven2`).
     Maven,
+    /// Python packages from a Simple API index (`pypi.org/simple`), chosen by a download
+    /// ranking and filtered by Python version, platform and release age.
+    Pypi,
 }
+
+/// `pypi`: when source archives are taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sdists {
+    /// Only for a release with no wheel that fits the chosen Pythons and platforms.
+    #[default]
+    Fallback,
+    /// For every release taken.
+    All,
+    Never,
+}
+
+/// `pypi`: the public list of the most-downloaded projects (`ranking = "top-pypi-packages"`).
+pub const TOP_PYPI_PACKAGES: &str = "https://hugovk.dev/top-pypi-packages/top-pypi-packages.min.json";
+
+/// `pypi`: projects left out unless `block` says otherwise: the large AI/ML frameworks and
+/// their GPU runtimes, which are hundreds of GB between them.
+pub const PYPI_DEFAULT_BLOCK: &[&str] = &[
+    "torch",
+    "torchvision",
+    "torchaudio",
+    "tensorflow",
+    "tensorflow-*",
+    "tf-nightly*",
+    "nvidia-*",
+    "jax",
+    "jaxlib",
+    "triton",
+    "tensorrt*",
+    "cupy-cuda*",
+    "onnxruntime-gpu",
+    "paddlepaddle*",
+    "mxnet*",
+];
 
 impl Format {
     /// Package registries: a selection of packages, not a whole repository.
     pub fn is_registry(self) -> bool {
-        matches!(self, Format::Crates | Format::Go | Format::Maven)
+        matches!(self, Format::Crates | Format::Go | Format::Maven | Format::Pypi)
     }
 }
 
@@ -191,6 +229,7 @@ impl std::fmt::Display for Format {
             Format::Crates => "crates",
             Format::Go => "go",
             Format::Maven => "maven",
+            Format::Pypi => "pypi",
         })
     }
 }
@@ -252,11 +291,35 @@ pub struct Repo {
     /// output of `mvn dependency:list` (one `group:artifact:type:version:scope` per line).
     #[serde(default)]
     pub lockfiles: Vec<PathBuf>,
+    /// `pypi`: the download ranking that says which projects are established:
+    /// `"top-pypi-packages"` (the default: the public list of the 15,000 most-downloaded
+    /// projects, fetched each run), a URL, or a file. `"none"`: only `packages` and `lockfiles`.
+    pub ranking: Option<String>,
+    /// `pypi`: only the first N projects of the ranking (default: all of it).
+    pub top: Option<usize>,
+    /// `pypi`: projects never taken (`*` and `?` wildcards), instead of the built-in list of
+    /// large AI/ML frameworks. `[]` blocks nothing.
+    pub block: Option<Vec<String>>,
+    /// `pypi`: the Python versions of the clients, as a version specifier (default `>=3.10`).
+    pub python: Option<String>,
+    /// `pypi`: client platforms (default `["x86_64"]`; also `aarch64`). glibc wheels only.
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    /// `pypi`: newest N stable releases per project and Python version (default 3).
+    pub keep_versions: Option<usize>,
+    /// `pypi`: leave out files uploaded less than this many days ago (default 30).
+    pub min_age_days: Option<u32>,
+    /// `pypi`: also take pre-releases.
+    #[serde(default)]
+    pub prereleases: bool,
+    /// `pypi`: when source archives are taken (default `fallback`).
+    pub sdists: Option<Sdists>,
     /// `crates`: also follow dev-dependencies of the selected crates.
     #[serde(default)]
     pub dev_dependencies: bool,
     /// `crates`: where crate files are downloaded from (default: the index's `config.json`
     /// `dl`, normally `https://static.crates.io/crates/`). Stored under that host.
+    /// `pypi`: where the index's files live (default `https://files.pythonhosted.org/packages/`).
     pub downloads: Option<String>,
     #[serde(default = "d_components")]
     pub components: Vec<String>,
@@ -673,7 +736,25 @@ impl Repo {
         if self.format == Format::Crates {
             v.push(url_dir(g, &self.crate_downloads())?);
         }
+        if self.format == Format::Pypi {
+            v.push(url_dir(g, &self.pypi_downloads())?);
+        }
         Ok(v)
+    }
+
+    /// `pypi`: the location of the index's files (configured, or PyPI's file host).
+    pub fn pypi_downloads(&self) -> String {
+        let d = self.downloads.clone().unwrap_or_else(|| "https://files.pythonhosted.org/packages/".to_string());
+        if d.ends_with('/') { d } else { format!("{d}/") }
+    }
+
+    /// `pypi`: the ranking as a URL, when it is fetched (not a file, not `"none"`).
+    pub fn pypi_ranking_url(&self) -> Option<String> {
+        match self.ranking.as_deref() {
+            None | Some("top-pypi-packages") => Some(TOP_PYPI_PACKAGES.to_string()),
+            Some(r) if r.starts_with("http://") || r.starts_with("https://") => Some(r.to_string()),
+            _ => None,
+        }
     }
 
     /// `crates`: the download location (configured, or crates.io's CDN).
@@ -802,7 +883,7 @@ impl Config {
                         bail!("repo {}: `{k}` is for format = \"rpm\" or \"files\"", r.name);
                     }
                 }
-                Format::Crates | Format::Go | Format::Maven => {
+                Format::Crates | Format::Go | Format::Maven | Format::Pypi => {
                     let other = [
                         ("suites", r.suites.is_empty()),
                         ("releases", r.releases.is_empty()),
@@ -819,20 +900,55 @@ impl Config {
                     if let Some((k, _)) = other.iter().find(|(_, unset)| !unset) {
                         bail!("repo {}: `{k}` does not apply to format = \"{}\"", r.name, r.format);
                     }
-                    if r.packages.is_empty() && r.lockfiles.is_empty() {
+                    let pypi = r.format == Format::Pypi;
+                    let ranked = pypi && r.ranking.as_deref() != Some("none");
+                    if r.packages.is_empty() && r.lockfiles.is_empty() && !ranked {
                         bail!(
                             "repo {}: format = \"{}\" needs `packages` or `lockfiles` (what to mirror)",
                             r.name,
                             r.format
                         );
                     }
+                    let pypi_only = [
+                        ("ranking", r.ranking.is_none()),
+                        ("top", r.top.is_none()),
+                        ("block", r.block.is_none()),
+                        ("python", r.python.is_none()),
+                        ("platforms", r.platforms.is_empty()),
+                        ("keep_versions", r.keep_versions.is_none()),
+                        ("min_age_days", r.min_age_days.is_none()),
+                        ("prereleases", !r.prereleases),
+                        ("sdists", r.sdists.is_none()),
+                    ];
+                    if !pypi && let Some((k, _)) = pypi_only.iter().find(|(_, unset)| !unset) {
+                        bail!("repo {}: `{k}` is for format = \"pypi\"", r.name);
+                    }
+                    if pypi {
+                        Url::parse(&r.pypi_downloads()).with_context(|| format!("repo {}: downloads", r.name))?;
+                        if r.keep_versions == Some(0) || r.top == Some(0) {
+                            bail!("repo {}: `keep_versions` and `top` must be at least 1", r.name);
+                        }
+                        for p in &r.platforms {
+                            if !matches!(p.as_str(), "x86_64" | "amd64" | "aarch64" | "arm64") {
+                                bail!("repo {}: unknown platform {p:?} (x86_64 or aarch64)", r.name);
+                            }
+                        }
+                        if let Some(f) = r.ranking.as_deref()
+                            && f != "none"
+                            && f != "top-pypi-packages"
+                            && r.pypi_ranking_url().is_none()
+                            && !Path::new(f).is_file()
+                        {
+                            bail!("repo {}: ranking file {f} does not exist", r.name);
+                        }
+                    }
                     for l in &r.lockfiles {
                         if !l.is_file() {
                             bail!("repo {}: lock file {} does not exist", r.name, l.display());
                         }
                     }
-                    if r.downloads.is_some() && r.format != Format::Crates {
-                        bail!("repo {}: `downloads` is for format = \"crates\"", r.name);
+                    if r.downloads.is_some() && !matches!(r.format, Format::Crates | Format::Pypi) {
+                        bail!("repo {}: `downloads` is for format = \"crates\" or \"pypi\"", r.name);
                     }
                     if r.dev_dependencies && r.format != Format::Crates {
                         bail!("repo {}: `dev_dependencies` is for format = \"crates\"", r.name);

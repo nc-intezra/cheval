@@ -607,6 +607,53 @@ Receiving side
 .RB ( ingest ):
 the chain ids accepted.
 Empty: the first chain to arrive, and no other.
+.SS Python packages (planning only)
+.TP
+.B format = "pypi"
+A Simple API index such as
+.IR https://pypi.org/simple/ .
+Projects are taken by rule, not by list. In this version
+.B cheval sync \-\-dry\-run
+reports what the rules select and how large it is; a real run refuses.
+.TP
+.BR ranking ", " top
+The download ranking naming the projects:
+.B top\-pypi\-packages
+(default: the public list of the 15,000 most-downloaded projects, fetched each run), a URL,
+a file (that JSON, or one name per line), or
+.BR none .
+.B top
+takes only its first N.
+.TP
+.BR packages ", " lockfiles ", " block
+Projects always taken
+.RI ( name ,
+optionally with a version specifier), pinned requirements files
+.RI ( name==version ),
+and projects never taken
+.RB ( *
+and
+.B ?
+wildcards; default: the large AI/ML frameworks;
+.B []
+blocks nothing).
+.TP
+.BR python ", " platforms
+The clients' Python versions as a version specifier (default
+.BR >=3.10 )
+and platforms (default
+.BR x86_64 ;
+also
+.BR aarch64 ).
+.TP
+.BR keep_versions ", " min_age_days ", " prereleases ", " sdists
+Newest N releases per Python version (default 3); minimum age of a file in days (default
+30); whether pre-releases count; and when source archives are taken:
+.B fallback
+(default: only for a release no wheel serves),
+.B all
+or
+.BR never .
 .SS [daemon]
 .TP
 .B schedule

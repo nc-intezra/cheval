@@ -428,6 +428,27 @@ Not yet: Rust toolchains (`static.rust-lang.org`), the Go checksum database, Mav
 version ranges and profiles (a dependency only reachable through them is reported, not
 followed), and Gradle-only metadata beyond `.module` files.
 
+## Python packages from PyPI (planning only, so far)
+
+PyPI is tens of TB and cannot be mirrored whole, so `format = "pypi"` takes it by rule:
+
+- **Which projects:** those on a download ranking, by default the public list of the
+  15,000 most-downloaded projects, which cheval fetches each run (`ranking`, `top`). Plus
+  `packages` and the pinned requirements in `lockfiles`; minus `block`, by default the large
+  AI/ML frameworks (torch, tensorflow, the CUDA wheels and the like).
+- **Which releases:** stable, not yanked, uploaded at least `min_age_days` ago (default
+  30); for each client Python version the newest `keep_versions` (default 3) it can
+  install. A Python that newer releases dropped keeps the last ones that supported it.
+- **Which files:** wheels that fit `python` (default `>=3.10`) and `platforms` (default
+  `x86_64`, glibc): pure-Python, CPython and stable-ABI wheels. The source archive only for
+  a release no wheel serves (`sdists = "fallback"`; also `"all"` and `"never"`).
+
+In this version the entry only plans: `cheval sync --dry-run` reads the ranking and every
+project page and reports projects, releases, files and bytes, the largest projects, and
+what is source-only or missing, so the rules can be settled before anything is
+downloaded. A real run refuses. Following dependencies and writing the mirror's own index
+come next. See [`examples/pypi.toml`](examples/pypi.toml).
+
 ## Serving the mirror
 
 Any static web server works; point it at `mirror_path` (or at a snapshot):

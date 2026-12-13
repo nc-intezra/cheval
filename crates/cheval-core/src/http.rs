@@ -232,6 +232,12 @@ impl RepoHttp {
         if repo.format == crate::config::Format::Crates {
             roots.push(Url::parse(&repo.crate_downloads()).with_context(|| format!("repo {}: downloads", repo.name))?);
         }
+        if repo.format == crate::config::Format::Pypi {
+            roots.push(Url::parse(&repo.pypi_downloads()).with_context(|| format!("repo {}: downloads", repo.name))?);
+            if let Some(r) = repo.pypi_ranking_url() {
+                roots.push(Url::parse(&r).with_context(|| format!("repo {}: ranking", repo.name))?);
+            }
+        }
         if let Some(ml) = &repo.metalink {
             // What the configuration vouches for is the location up to the first
             // placeholder: the file when they sit in the query, else the directory.
@@ -247,6 +253,13 @@ impl RepoHttp {
             }
         }
         let mut headers = HeaderMap::new();
+        if repo.format == crate::config::Format::Pypi {
+            // The Simple API's JSON form (PEP 691); HTML is the fallback of older indexes.
+            headers.insert(
+                reqwest::header::ACCEPT,
+                HeaderValue::from_static("application/vnd.pypi.simple.v1+json, text/html;q=0.1"),
+            );
+        }
         let mut basic: Option<(String, String)> = repo.url_credentials();
         if let Some(a) = &repo.auth {
             if let Some(c) = &a.client_cert {

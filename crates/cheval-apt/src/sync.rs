@@ -227,7 +227,7 @@ async fn sync_repo(ctx: Arc<Ctx>, idx: usize, repo: Repo) -> RepoOutcome {
             };
             cheval_rpm::sync::sync_entry(&env, idx, &repo, &staging, &mut out).await
         }
-        Format::Crates | Format::Go | Format::Maven => {
+        Format::Crates | Format::Go | Format::Maven | Format::Pypi => {
             let env = cheval_registry::Env {
                 g: &ctx.g,
                 net: &ctx.net,
